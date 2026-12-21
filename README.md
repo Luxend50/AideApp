@@ -17,6 +17,11 @@ Daybook is a local personal-aide app with a source-first news brief, read-only G
 
 ## New features
 
+- The news brief mixes RSS headlines from France 24, Al Jazeera, The Wall Street Journal, NPR, RT and Jordan News across Iran, the Middle East, US politics, Russia–Ukraine, Jordan, world news and a business/technology discovery feed. RT is Russian state-funded; some articles require a subscription. Topic matches use keywords and can be incomplete. The mix balances topics and publishers, not importance.
+- Headlines shown in For you are excluded from the topic tabs. Both news views share the same selection until the brief is refreshed.
+- Images supplied in news feeds are displayed with available photo credits for personal RSS reading. Images load directly from their hosts, which receive the viewer's IP address; feeds without usable images show text instead. Use of these feeds is for personal, non-commercial reading.
+- Jordan events has a monthly calendar and links to direct eTathkara and Platinumlist listings, Wherepicks (including its Amman concert page), and the official Jordan Calendar via Plan Jordan. Platinumlist may restrict access or omit the date details needed for an event; inaccessible listings are reported, not bypassed. The app attempts to exclude parties using source categories and keywords; this filter and source coverage are incomplete. Multi-day ranges do not guarantee an event occurs daily. Check the original listing for the schedule, tickets and changes.
+- Optional [Perigon Instagram search](https://perigon.io/docs/api/social-instagram-posts-api) is configured in **Connections & settings** with a Perigon API key; no Instagram password or organizer handles are needed. One query combines English and Arabic Jordan event terms with Perigon's Jordan location filter and returns the first page of recent public posts and Reels; posts without a Jordan location tag may be missed. Caption, transcript and on-screen text are checked for event leads when available. Daybook attempts at most one query per rolling 24 hours when events are opened or refreshed, including after failures; there is no background schedule. Perigon charges 3 credits per successful request. Its starter credits are one-time. Results are unverified, incomplete and may include past or unrelated events; confirm details in Instagram.
 - Weather location can be changed in Settings (Open-Meteo place search); news and weather refresh every 10 minutes. Mail and unread inbox counts (combined and per mailbox) are fetched once per session unless you press Refresh or load more messages.
 - In the inbox, **Mark all as read here** marks the selected mailbox's currently counted unread messages as read only in this browser. Gmail and Outlook are unchanged. Daybook retrieves unread message identifiers to maintain local counts, which can take longer for large inboxes. Disconnecting a mailbox clears its local read marks.
 - Select unread messages with their checkboxes, then choose **Mark selected as read** to mark only those messages locally.
@@ -38,6 +43,7 @@ Each provider requires an OAuth client for this local app. Google sign-in uses A
 2. Configure the OAuth consent screen. Add your Google account as a test user if the app is in testing.
 3. Create a standard OAuth client with application type **Desktop app**. Do not select the AI-powered-agent option. Download the client JSON file.
 4. Copy `client_id` and `client_secret` from the JSON into the matching fields in Daybook’s **Connections & settings**, then select **Connect Gmail**. The fields clear and collapse after saving; the secret is protected with DPAPI.
+5. To add another mailbox, select **Connect Gmail 2** and choose a different Google account. If the consent screen is in testing, add the second account as a test user too. Each mailbox has its own inbox, unread marks and disconnect button.
 
 Daybook requests the `gmail.readonly` scope to show recent inbox metadata and short previews. Google classifies this as a restricted scope; publishing this app broadly may require verification and security review.
 
@@ -52,8 +58,10 @@ Organization policies may require administrator consent.
 
 ## Data and limitations
 
-- The local PowerShell server listens on localhost. Mail requests go directly to Google or Microsoft. News headlines come from BBC News RSS feeds (World and Middle East) and Jordan News RSS (Jordan). Amman weather comes from Open-Meteo.
-- News feeds are cached locally for 10 minutes. Headlines and short publisher summaries link to the original reports; Daybook does not generate or verify them. Jordan government alerts, legal notices, and official event listings are not integrated yet.
+- The local PowerShell server listens on localhost. Mail requests go directly to Google or Microsoft. News headlines come from the RSS feeds listed above. Event listings are fetched from eTathkara, Platinumlist, Wherepicks and Plan Jordan; Amman weather comes from Open-Meteo.
+- News feeds and event listings are cached locally for 10 minutes. Headlines and short publisher summaries link to the original reports; Daybook does not generate or verify them. Jordan government alerts and legal notices are not integrated yet.
+- HasData is disabled and no requests are made to it. An existing encrypted HasData state file at `%LOCALAPPDATA%\PersonalAide\hasdata.bin` is left in place.
+- Perigon requests send Jordan event search terms and the API key to Perigon. Its key, last request timestamp and minimal saved leads are protected by Windows DPAPI for the current Windows user at `%LOCALAPPDATA%\PersonalAide\perigon.bin`; the key is never returned to the browser. Disconnect removes the key and cached leads while retaining the timestamp to enforce the limit. Review [Perigon's privacy policy](https://perigon.io/privacy) for provider-side handling.
 - Mail previews are read-only. Daybook does not read or store full message bodies, and it cannot send or modify messages.
 - OAuth tokens are encrypted with Windows DPAPI for the current Windows user and stored at `%LOCALAPPDATA%\PersonalAide\tokens.bin`.
 - Google and Microsoft client IDs are stored locally at `%LOCALAPPDATA%\PersonalAide\client-ids.json`; only the last four digits are returned to the browser. The full IDs are required for OAuth and are not secrets.

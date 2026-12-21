@@ -5,6 +5,8 @@ import { createMailCache } from './js/mail-cache.js';
 import { createStore, STORAGE_KEYS } from './js/store.js';
 import { createUnreadCounts } from './js/unread-counts.js';
 import { createLocalMailRead } from './js/local-mail-read.js';
+import { arrangeNewsForDisplay, createBriefingSnapshotLoader, selectBriefing } from './js/news.js';
+import { jordanToday, monthDays, upcomingEventsForMonth } from './js/events.js';
 
 const themeKey = 'daybook-theme';
 const themeQuery = window.matchMedia('(prefers-color-scheme: dark)');
@@ -41,17 +43,21 @@ const startRequest = createRequestTracker();
 const NEWS_REFRESH_MS = 10 * 60 * 1000;
 const MAIL_PAGE_SIZE = 10;
 const MAIL_MAX = 30;
-const topicLabels = { world: 'World', 'middle-east': 'Middle East', jordan: 'Jordan' };
+const topicLabels = { 'for-you': 'For you', iran: 'Iran', 'middle-east': 'Middle East', 'us-politics': 'US politics', ukraine: 'Russia–Ukraine', jordan: 'Jordan', world: 'World', explore: 'Business & technology' };
 let connectionStatus = {
   googleConnected: false,
+  google2Connected: false,
   microsoftConnected: false,
   googleConfigured: false,
   googleClientSecretConfigured: false,
   microsoftConfigured: false
 };
 let selectedProvider = localStorage.getItem('daybook-selected-provider') || 'google';
-let selectedOverviewTopic = 'world';
-let selectedBriefingTopic = 'world';
+let selectedOverviewTopic = 'for-you';
+let selectedBriefingTopic = 'for-you';
+let eventsData = null;
+let eventsMonth = jordanToday().slice(0, 7);
+let selectedEventDay = '';
 
 function makeElement(tag, className, text) {
   const element = document.createElement(tag);
@@ -92,8 +98,38 @@ function renderNews(container, articles, emptyMessage) {
     container.append(makeElement('p', 'empty-note', emptyMessage));
     return;
   }
-  articles.forEach(article => {
+  const moreHeading = makeElement('h3', 'news-more-heading', 'More stories');
+  const entries = articles.map(article => {
     const item = makeElement('article', 'news-item');
+    const entry = { item, imageLoaded: false };
+    if (article.image) {
+      const imageUrl = safeUrl(article.image);
+      if (imageUrl) {
+        item.classList.add('has-image');
+        const figure = makeElement('figure', 'news-figure');
+        const image = document.createElement('img');
+        image.alt = '';
+        image.loading = 'eager';
+        image.referrerPolicy = 'no-referrer';
+        image.addEventListener('load', () => {
+          if (!container.contains(item)) return;
+          entry.imageLoaded = true;
+          updateLayout();
+        });
+        image.addEventListener('error', () => {
+          figure.remove();
+          item.classList.remove('has-image');
+          if (!container.contains(item)) return;
+          entry.imageLoaded = false;
+          updateLayout();
+        });
+        image.src = imageUrl;
+        figure.append(image);
+        if (article.imageCredit) figure.append(makeElement('figcaption', '', article.imageCredit));
+        item.append(figure);
+      }
+    }
+    const body = makeElement('div', 'news-body');
     const heading = makeElement('h3');
     const link = makeElement('a', '', article.title || 'Untitled report');
     try {
@@ -107,13 +143,209 @@ function renderNews(container, articles, emptyMessage) {
       link.className = 'unlinked-title';
     }
     heading.append(link);
-    item.append(heading);
-    if (article.summary) item.append(makeElement('p', 'news-summary', article.summary));
+    body.append(heading);
+    if (article.summary) body.append(makeElement('p', 'news-summary', article.summary));
     const meta = [article.source, formatDate(article.published)].filter(Boolean).join(' · ');
-    if (meta) item.append(makeElement('p', 'news-meta', meta));
+    if (meta) body.append(makeElement('p', 'news-meta', meta));
+    item.append(body);
     container.append(item);
+    return entry;
+  });
+  const kicker = makeElement('p', 'news-kicker', 'In focus');
+
+  function updateLayout() {
+    const { featured, remaining } = arrangeNewsForDisplay(entries);
+    entries.forEach(entry => {
+      const index = featured.indexOf(entry);
+      entry.item.classList.toggle('news-item--lead', index === 0);
+      entry.item.classList.toggle('news-item--support', index > 0);
+      entry.item.classList.toggle('news-item--only-support', index === 1 && featured.length === 2);
+      entry.item.classList.toggle('news-item--compact', index < 0);
+    });
+    if (featured.length) featured[0].item.querySelector('.news-body').prepend(kicker);
+    else kicker.remove();
+
+    const ordered = [...featured.map(entry => entry.item)];
+    if (remaining.length) ordered.push(moreHeading, ...remaining.map(entry => entry.item));
+    else moreHeading.remove();
+    let cursor = container.firstChild;
+    ordered.forEach(node => {
+      if (node !== cursor) container.insertBefore(node, cursor);
+      cursor = node.nextSibling;
+    });
+  }
+  updateLayout();
+}
+
+function renderEvents() {
+  const [year, monthNumber] = eventsMonth.split('-').map(Number);
+  const month = monthNumber - 1;
+  const { leading, days } = monthDays(year, month);
+  const today = jordanToday();
+  const events = upcomingEventsForMonth(eventsData || [], year, month, today);
+  const monthLabel = new Intl.DateTimeFormat('en', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(Date.UTC(year, month, 1)));
+  document.getElementById('events-month').textContent = monthLabel;
+  document.getElementById('events-list-title').textContent = selectedEventDay
+    ? new Intl.DateTimeFormat('en', { dateStyle: 'full', timeZone: 'UTC' }).format(new Date(`${selectedEventDay}T00:00:00Z`))
+    : monthLabel;
+  document.getElementById('events-all').hidden = !selectedEventDay;
+  const calendar = document.getElementById('events-calendar-days');
+  calendar.replaceChildren();
+  for (let i = 0; i < leading; i++) calendar.append(makeElement('span', 'events-day-empty'));
+  days.forEach(day => {
+    const count = events.filter(event => event.startDate === day).length;
+    const button = makeElement('button', 'events-day', String(Number(day.slice(-2))));
+    button.type = 'button';
+    button.classList.toggle('has-events', count > 0);
+    button.classList.toggle('selected', selectedEventDay === day);
+    button.classList.toggle('today', day === today);
+    button.dataset.date = day;
+    button.setAttribute('aria-pressed', String(selectedEventDay === day));
+    const label = new Intl.DateTimeFormat('en', { dateStyle: 'full', timeZone: 'UTC' }).format(new Date(`${day}T00:00:00Z`));
+    button.setAttribute('aria-label', `${label}, ${count} event${count === 1 ? '' : 's'} starting`);
+    button.addEventListener('click', () => {
+      selectedEventDay = day;
+      renderEvents();
+      calendar.querySelector(`[data-date="${day}"]`).focus();
+    });
+    calendar.append(button);
+  });
+  const list = document.getElementById('events-list');
+  list.replaceChildren();
+  if (!eventsData) return;
+  const visible = selectedEventDay ? events.filter(event => event.startDate === selectedEventDay) : events;
+  if (!visible.length) {
+    list.append(makeElement('p', 'empty-note', selectedEventDay ? 'No listed events start on this date.' : 'No upcoming events were found for this month.'));
+    return;
+  }
+  const dateFormat = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  visible.forEach(event => {
+    const item = makeElement('article', 'event-item');
+    const heading = makeElement('h3');
+    const url = safeUrl(event.url);
+    if (url) {
+      const link = makeElement('a', '', event.title);
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      heading.append(link);
+    } else heading.textContent = event.title;
+    item.append(heading);
+    let date = dateFormat.format(new Date(`${event.startDate}T00:00:00Z`));
+    if (event.endDate !== event.startDate) date += ` – ${dateFormat.format(new Date(`${event.endDate}T00:00:00Z`))} · Check schedule`;
+    else if (event.time) date += ` · ${event.time} (Jordan time)`;
+    item.append(makeElement('p', 'event-date', date));
+    const location = [event.venue, event.city].filter(Boolean).join(' · ');
+    if (location) item.append(makeElement('p', 'event-location', location));
+    item.append(makeElement('p', 'event-source', event.source));
+    list.append(item);
   });
 }
+
+async function loadEvents(force = false) {
+  const status = document.getElementById('events-status');
+  const isCurrent = startRequest(status);
+  setLoading(status, 'Loading upcoming events…');
+  try {
+    const result = await requestJson(`/api/events${force ? '?refresh=1' : ''}`);
+    if (!Array.isArray(result.events) || !Array.isArray(result.unavailable)) throw new Error('The event sources returned an invalid response.');
+    if (!isCurrent()) return;
+    eventsData = result.events;
+    status.replaceChildren();
+    if (result.unavailable.length) status.append(makeElement('p', 'inline-error-text', `Some event sources could not be loaded: ${result.unavailable.join(', ')}. Refresh to try again.`));
+    renderEvents();
+  } catch (error) {
+    if (!isCurrent()) return;
+    setError(status, 'Events', error, () => loadEvents(true));
+  }
+}
+
+async function loadInstagramEvents() {
+  const container = document.getElementById('perigon-events');
+  const isCurrent = startRequest(container);
+  setLoading(container, 'Checking Instagram event leads…');
+  try {
+    const result = await requestJson('/api/perigon/scan', { method: 'POST', body: {} });
+    if (!Array.isArray(result.leads) || !Array.isArray(result.warnings)) throw new Error('Instagram results were invalid.');
+    if (!isCurrent()) return;
+    container.replaceChildren();
+    if (!result.configured) {
+      container.append(makeElement('p', 'empty-note', 'Add your Perigon API key in Connections & settings.'));
+      return;
+    }
+    result.warnings.forEach(warning => container.append(makeElement('p', 'inline-error-text', warning)));
+    if (!result.leads.length && !result.warnings.length) container.append(makeElement('p', 'empty-note', 'No matching posts found. Searches and text filtering can miss events.'));
+    result.leads.forEach(lead => {
+      const url = safeUrl(lead.url);
+      if (!url) return;
+      const item = makeElement('article', 'event-item');
+      const heading = makeElement('h3');
+      const link = makeElement('a', '', lead.kind || 'Possible event');
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      heading.append(link);
+      item.append(heading);
+      if (lead.possibleDate) item.append(makeElement('p', 'event-date', `Possible date: ${lead.possibleDate} · Verify in post`));
+      item.append(makeElement('p', 'event-source', `${lead.account ? `@${lead.account} · ` : ''}Instagram via Perigon · Verify details`));
+      container.append(item);
+    });
+  } catch (error) {
+    if (isCurrent()) setError(container, 'Perigon Instagram events', error, () => loadInstagramEvents());
+  }
+}
+
+async function loadPerigonSettings() {
+  const result = await requestJson('/api/perigon/settings');
+  document.getElementById('perigon-key').placeholder = result.configured ? 'Saved securely; leave blank to keep' : 'Enter a Perigon API key';
+}
+
+document.getElementById('perigon-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const status = document.getElementById('perigon-status');
+  const key = document.getElementById('perigon-key');
+  status.classList.remove('save-error');
+  try {
+    await requestJson('/api/perigon/settings', { method: 'POST', body: { key: key.value } });
+    key.value = '';
+    await loadPerigonSettings();
+    status.textContent = 'Saved. Open Jordan events to search Instagram posts.';
+  } catch (error) {
+    status.textContent = `Could not save: ${error.message}`;
+    status.classList.add('save-error');
+  } finally { key.value = ''; }
+});
+
+document.getElementById('perigon-disconnect').addEventListener('click', async () => {
+  const status = document.getElementById('perigon-status');
+  status.classList.remove('save-error');
+  try {
+    await requestJson('/api/perigon/settings', { method: 'POST', body: { disconnect: true } });
+    document.getElementById('perigon-key').value = '';
+    await loadPerigonSettings();
+    status.textContent = 'Disconnected. The local key and saved leads were removed.';
+  } catch (error) {
+    status.textContent = `Could not disconnect: ${error.message}`;
+    status.classList.add('save-error');
+  }
+});
+
+async function requestBriefing(feed) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const result = await requestJson(`/api/briefing?feed=${encodeURIComponent(feed)}`, { signal: controller.signal });
+    if (!Array.isArray(result.articles)) throw new Error('The news feed returned an invalid response.');
+    return result;
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error('The news feed took too long to respond.');
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+const briefingSnapshots = createBriefingSnapshotLoader(requestBriefing);
 
 async function loadBriefing(topic, container, buttonSelector, currentButton, labelId, silent = false) {
   const isCurrent = startRequest(container);
@@ -127,16 +359,27 @@ async function loadBriefing(topic, container, buttonSelector, currentButton, lab
   if (!silent) setLoading(container, `Loading ${topicLabels[topic]} headlines…`);
   if (labelId) {
     document.getElementById(labelId).textContent = `${topicLabels[topic].toUpperCase()} HEADLINES`;
-    document.getElementById('briefing-source').textContent = topic === 'jordan' ? 'Jordan News' : 'BBC News';
+    document.getElementById('briefing-source').textContent = 'Multiple sources';
   }
   try {
-    const result = await requestJson(`/api/briefing?topic=${encodeURIComponent(topic)}`);
+    const snapshot = await briefingSnapshots.get();
     if (!isCurrent()) return;
-    renderNews(container, result.articles, 'No recent headlines were returned for this topic.');
+    const { articles, unavailable } = selectBriefing(snapshot, topic);
+    const emptyMessage = topic === 'for-you' ? 'No matching recent headlines were found. Try another topic.' : 'No other matching headlines were found. Stories in For you are excluded.';
+    renderNews(container, articles, emptyMessage);
+    if (unavailable.length) container.append(makeElement('p', 'inline-error-text', `Some feeds could not be loaded: ${unavailable.join(', ')}. Refresh to try again.`));
   } catch (error) {
     if (!isCurrent()) return;
     if (silent && container.querySelector('.news-item')) return;
     setError(container, 'Headlines', error, () => loadBriefing(topic, container, buttonSelector, currentButton, labelId));
+  }
+
+  function refreshNewsViews(silent = false) {
+    briefingSnapshots.refresh();
+    return Promise.all([
+      loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector(`[data-overview-topic="${selectedOverviewTopic}"]`), undefined, silent),
+      loadBriefing(selectedBriefingTopic, document.getElementById('briefing-news'), '[data-briefing-topic]', document.querySelector(`[data-briefing-topic="${selectedBriefingTopic}"]`), 'briefing-label', silent)
+    ]);
   }
 }
 
@@ -211,7 +454,7 @@ function renderMailList(container, messages, emptyMessage) {
     return;
   }
   messages.forEach(message => {
-    const provider = message.provider === 'Gmail' ? 'google' : message.provider === 'Outlook' ? 'microsoft' : null;
+    const provider = message.mailbox || (message.provider === 'Gmail' ? 'google' : message.provider === 'Outlook' ? 'microsoft' : null);
     const unread = message.isRead === false && !(provider && localMailRead.ids(provider).has(message.id));
     const row = makeElement('article', `mail-row${unread ? ' is-unread' : ''}`);
     row.dataset.mailProvider = provider || '';
@@ -273,21 +516,21 @@ function clearMailSelection() {
 }
 
 function providerConnected(provider) {
-  return provider === 'google' ? connectionStatus.googleConnected : connectionStatus.microsoftConnected;
+  return Boolean(connectionStatus[`${provider}Connected`]);
 }
 
 function providerConfigured(provider) {
-  return provider === 'google'
+  return provider === 'google' || provider === 'google2'
     ? connectionStatus.googleConfigured && connectionStatus.googleClientSecretConfigured
     : connectionStatus.microsoftConfigured;
 }
 
 function providerName(provider) {
-  return provider === 'google' ? 'Gmail' : 'Outlook';
+  return provider === 'google' ? 'Gmail' : provider === 'google2' ? 'Gmail 2' : 'Outlook';
 }
 
 function providerSetupMessage(provider) {
-  if (provider === 'google') {
+  if (provider === 'google' || provider === 'google2') {
     return 'Enter the Google client ID and secret once under Connections & settings, then connect Gmail.';
   }
   return 'Add the Microsoft Application (client) ID under Connections & settings, then connect Outlook.';
@@ -320,7 +563,7 @@ function updateCredentialForms() {
 }
 
 function updateConnectionViews() {
-  const count = Number(connectionStatus.googleConnected) + Number(connectionStatus.microsoftConnected);
+  const count = ['google', 'google2', 'microsoft'].filter(providerConnected).length;
   const status = document.getElementById('connection-status');
   status.innerHTML = '';
   const indicator = makeElement('i');
@@ -328,14 +571,15 @@ function updateConnectionViews() {
   indicator.className = count ? 'connected' : '';
   updateUnreadBadge();
 
-  ['google', 'microsoft'].forEach(provider => {
-    const label = provider === 'google' ? 'google' : 'microsoft';
+  ['google', 'google2', 'microsoft'].forEach(provider => {
+    const label = provider;
     const state = document.getElementById(`${label}-connection`);
     const connect = document.getElementById(`${label}-connect`);
     const disconnect = document.getElementById(`${label}-disconnect`);
     disconnect.hidden = !providerConnected(provider);
     if (providerConnected(provider)) {
-      state.textContent = 'Connected · read-only';
+      const email = connectionStatus[`${provider}Email`];
+      state.textContent = email ? `${email} · read-only` : 'Connected · read-only';
       state.className = 'provider-state is-connected';
       connect.textContent = 'Mailbox connected';
       connect.classList.add('is-disabled');
@@ -373,7 +617,7 @@ async function loadStatus() {
 }
 
 async function disconnectMailbox(provider) {
-  const label = provider === 'google' ? 'google' : 'microsoft';
+  const label = provider;
   const button = document.getElementById(`${label}-disconnect`);
   const status = document.getElementById(`${label}-disconnect-status`);
   button.disabled = true;
@@ -413,6 +657,7 @@ async function disconnectMailbox(provider) {
 }
 
 document.getElementById('google-disconnect').addEventListener('click', () => disconnectMailbox('google'));
+document.getElementById('google2-disconnect').addEventListener('click', () => disconnectMailbox('google2'));
 document.getElementById('microsoft-disconnect').addEventListener('click', () => disconnectMailbox('microsoft'));
 
 document.getElementById('client-id-form').addEventListener('submit', async event => {
@@ -570,7 +815,7 @@ const mailCache = createMailCache(async (provider, limit) => {
 
 function updateUnreadBadge() {
   const badge = document.getElementById('inbox-count');
-  const providers = ['google', 'microsoft'].filter(providerConnected);
+  const providers = ['google', 'google2', 'microsoft'].filter(providerConnected);
   const summary = unreadCounts.summary(providers);
   badge.hidden = summary.status === 'empty' || summary.status === 'pending' || (summary.status === 'ready' && summary.count === 0);
   const description = summary.status === 'error'
@@ -580,7 +825,7 @@ function updateUnreadBadge() {
   badge.setAttribute('aria-label', description);
   badge.title = description;
 
-  ['google', 'microsoft'].forEach(provider => {
+  ['google', 'google2', 'microsoft'].forEach(provider => {
     const providerBadge = document.getElementById(`${provider}-unread`);
     const state = unreadCounts.summary(providerConnected(provider) ? [provider] : []);
     providerBadge.hidden = state.status === 'empty' || state.status === 'pending';
@@ -649,7 +894,7 @@ async function loadMailbox(provider, container, force = false, limit = MAIL_PAGE
 
 async function loadOverviewMail(force = false) {
   const container = document.getElementById('overview-emails');
-  const providers = ['google', 'microsoft'].filter(providerConnected);
+  const providers = ['google', 'google2', 'microsoft'].filter(providerConnected);
   if (!providers.length) {
     container.replaceChildren();
     const row = makeElement('div', 'empty-mail');
@@ -786,6 +1031,11 @@ function showPage(name) {
     loadMailbox(selectedProvider, document.getElementById('all-emails'));
   }
   if (name === 'briefing') loadBriefing(selectedBriefingTopic, document.getElementById('briefing-news'), '[data-briefing-topic]', null, 'briefing-label');
+  if (name === 'events') {
+    renderEvents();
+    if (!eventsData) loadEvents();
+    loadInstagramEvents();
+  }
 }
 
 function saveText(key, value, statusId, message) {
@@ -826,12 +1076,26 @@ document.querySelectorAll('[data-provider-select]').forEach(button => button.add
 
 document.getElementById('refresh-brief').addEventListener('click', async () => {
   await Promise.all([
-    loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector(`[data-overview-topic="${selectedOverviewTopic}"]`)),
+    refreshNewsViews(),
     loadWeather(),
     loadOverviewMail(true)
   ]);
 });
-document.getElementById('refresh-news').addEventListener('click', () => loadBriefing(selectedBriefingTopic, document.getElementById('briefing-news'), '[data-briefing-topic]', document.querySelector(`[data-briefing-topic="${selectedBriefingTopic}"]`), 'briefing-label'));
+document.getElementById('refresh-news').addEventListener('click', () => refreshNewsViews());
+document.getElementById('refresh-events').addEventListener('click', () => { loadEvents(true); loadInstagramEvents(); });
+document.getElementById('events-all').addEventListener('click', () => {
+  selectedEventDay = '';
+  renderEvents();
+  document.getElementById('events-month').focus();
+});
+function changeEventsMonth(offset) {
+  const [year, month] = eventsMonth.split('-').map(Number);
+  eventsMonth = new Date(Date.UTC(year, month - 1 + offset, 1)).toISOString().slice(0, 7);
+  selectedEventDay = '';
+  renderEvents();
+}
+document.getElementById('events-prev').addEventListener('click', () => changeEventsMonth(-1));
+document.getElementById('events-next').addEventListener('click', () => changeEventsMonth(1));
 document.getElementById('refresh-mail').addEventListener('click', () => loadMailbox(selectedProvider, document.getElementById('all-emails'), true));
 document.getElementById('mark-selected-read').addEventListener('click', async () => {
   if (!selectedMessages.size || mailboxLoading) return;
@@ -1071,10 +1335,7 @@ let lastLiveRefresh = Date.now();
 function refreshLiveData() {
   if (Date.now() - lastLiveRefresh < NEWS_REFRESH_MS - 1000) return;
   lastLiveRefresh = Date.now();
-  loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector(`[data-overview-topic="${selectedOverviewTopic}"]`), undefined, true);
-  if (document.getElementById('page-briefing').classList.contains('active')) {
-    loadBriefing(selectedBriefingTopic, document.getElementById('briefing-news'), '[data-briefing-topic]', document.querySelector(`[data-briefing-topic="${selectedBriefingTopic}"]`), 'briefing-label', true);
-  }
+  refreshNewsViews(true);
   loadWeather(true);
 }
 
@@ -1094,10 +1355,15 @@ if (new URLSearchParams(window.location.search).get('connected') === '1') {
 }
 
 async function initialize() {
+  loadPerigonSettings().catch(error => {
+    const status = document.getElementById('perigon-status');
+    status.textContent = `Could not load Perigon settings: ${error.message}`;
+    status.classList.add('save-error');
+  });
   await loadStatus();
   await Promise.all([
     loadWeather(),
-    loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector('[data-overview-topic="world"]')),
+    loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector('[data-overview-topic="for-you"]')),
     loadOverviewMail()
   ]);
 }

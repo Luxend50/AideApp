@@ -1,7 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $serverPath = Join-Path $PSScriptRoot '..\server.ps1'
 $ast = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $serverPath), [ref]$null, [ref]$null)
-$wanted = 'Get-LastFourDigits', 'Get-HttpStatusForError', 'ConvertFrom-RssFeed', 'Remove-ExpiredAuthTransactions', 'ConvertTo-Coordinate', 'Write-FileAtomic', 'Get-CachedValue', 'Get-UnreadCount', 'Get-UnreadMessageIds', 'Encode-QueryValue'
+$wanted = 'Get-LastFourDigits', 'Get-HttpStatusForError', 'ConvertTo-FeedImageUrl', 'Get-RssImage', 'ConvertFrom-RssFeed', 'Get-Briefing', 'Get-NewsFeed', 'Remove-ExpiredAuthTransactions', 'ConvertTo-Coordinate', 'Write-FileAtomic', 'Get-CachedValue', 'Get-UnreadCount', 'Get-UnreadMessageIds', 'Encode-QueryValue', 'Get-EventAttribute', 'ConvertTo-EventDate', 'ConvertFrom-EtathkaraEvents', 'Get-PlatinumlistEventUrls', 'ConvertFrom-PlatinumlistEventDetail', 'ConvertFrom-WherepicksEvents', 'ConvertFrom-PlanJordanEvents', 'Get-MissingConcertUrls', 'ConvertFrom-WherepicksEventDetail', 'Get-JordanEvents', 'Invoke-WithHasDataLock', 'Read-HasDataState', 'Write-HasDataState', 'Get-HasDataKeywords', 'ConvertFrom-HasDataReels', 'Get-HasDataSettings', 'Get-HasDataFailureReason', 'Get-HasDataLeads', 'Invoke-WithPerigonLock', 'Read-PerigonState', 'Write-PerigonState', 'Get-PerigonKeywords', 'ConvertFrom-PerigonPosts', 'Get-PerigonSettings', 'Get-PerigonLeads'
+$wanted += 'Get-ProviderConfig', 'Start-ProviderAuthorization', 'Complete-ProviderAuthorization', 'Get-AccessTokenCore', 'Get-MailMessages', 'New-RandomToken', 'ConvertTo-Base64Url'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true)) {
   . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -22,10 +23,252 @@ Assert-Equal 'status not configured' 503 (Get-HttpStatusForError 'Google is not 
 Assert-Equal 'status 429' 429 (Get-HttpStatusForError 'The remote server returned an error: (429) Too Many')
 Assert-Equal 'status default' 502 (Get-HttpStatusForError 'boom')
 
+$wherepicks = @'
+<script type="application/ld+json">{"@type":"ItemList","numberOfItems":3}</script>
+<article class="card" data-th="party" data-k="concerts theatre"><span data-start="2027-01-10T19:00:00+03:00"></span><div class="meta">Sun 10 Jan · 19:00 · Concert hall</div><button class="save" data-t="Piano &amp; strings" data-u="/en/e/pl1/piano" data-v="Concert hall" data-c="amman"></button></article>
+<article class="card" data-k="nightlife"><span data-start="2027-01-10T21:00:00+03:00"></span><button class="save" data-t="Dancing" data-u="/en/e/pl2/dancing"></button></article>
+<article class="card" data-k="workshops"><span data-start="2027-02-29T10:00:00+03:00"></span><button class="save" data-t="Invalid date" data-u="/en/e/pl3/invalid"></button></article>
+'@
+$eventItems = @(ConvertFrom-WherepicksEvents $wherepicks)
+Assert-Equal 'event category uses category not visual theme' 1 $eventItems.Count
+Assert-Equal 'event title decoded' 'Piano & strings' $eventItems[0].title
+Assert-Equal 'event date retained in Jordan' '2027-01-10' $eventItems[0].startDate
+Assert-Equal 'event time retained when displayed' '19:00' $eventItems[0].time
+Assert-Equal 'event link constrained to source' 'https://wherepicks.com/en/e/pl1/piano' $eventItems[0].url
+$planEvents = '<script type="application/ld+json">{"@type":"Event","name":"Art show","startDate":"2027-01-01","endDate":"2027-01-03","url":"https://calendar.jo/Events/View/123","location":{"address":{"addressLocality":"Amman"}}}</script><script type="application/ld+json">{"@type":"Event","name":"DJ party","startDate":"2027-01-01","url":"https://calendar.jo/Events/View/124"}</script>'
+$officialItems = @(ConvertFrom-PlanJordanEvents $planEvents)
+Assert-Equal 'official party excluded' 1 $officialItems.Count
+Assert-Equal 'official event date range retained' '2027-01-03' $officialItems[0].endDate
+$concertList = '<script type="application/ld+json">{"@type":"ItemList","itemListElement":[{"name":"Piano recital","url":"https://wherepicks.com/en/e/pl10/piano"},{"name":"DJ party","url":"https://wherepicks.com/en/e/pl11/party"},{"name":"Bad","url":"https://other.example/en/e/pl12/bad"}]}</script>'
+$missingConcerts = @(Get-MissingConcertUrls $concertList @())
+Assert-Equal 'missing concert links constrained and parties excluded' 1 $missingConcerts.Count
+$concertDetail = '<script type="application/ld+json">{"@type":"Event","name":"Piano recital","startDate":"2027-01-10T19:00:00+03:00","endDate":"2027-01-10","url":"https://wherepicks.com/en/e/pl10/piano","location":{"name":"Theatre","address":{"addressLocality":"Amman"}}}</script>'
+$concert = @(ConvertFrom-WherepicksEventDetail $concertDetail $missingConcerts[0])
+Assert-Equal 'future concert details keep Jordan time' '19:00' $concert[0].time
+Assert-Equal 'future concert details keep venue' 'Theatre' $concert[0].venue
+$badEventsRejected = $false
+try { $null = @(ConvertFrom-WherepicksEvents '<html>Unavailable</html>') } catch { $badEventsRejected = $true }
+Assert-Equal 'event source error is not an empty success' $true $badEventsRejected
+
+$etathkara = @'
+{"status":true,"data":[
+  {"eventNameEn":"Piano recital","eventKey":"piano","eventDate":"2027-01-10T19:00:00","eventEndDate":"2027-01-11T00:00:00","eventCountry":{"scEnDesc":"Jordan"},"eventCity":{"scEnDesc":"Amman"},"eventAddressEn":"Theatre","eventType":{"scEnDesc":"Concerts"}},
+  {"eventNameEn":"Art fair","eventKey":"art-fair","eventDate":"2027-01-12T10:00:00","eventEndDate":"2027-01-14T20:00:00","eventCountry":{"scEnDesc":"Jordan"}},
+  {"eventNameEn":"DJ party","eventKey":"party","eventDate":"2027-01-10T21:00:00","eventCountry":{"scEnDesc":"Jordan"}},
+  {"eventNameEn":"New Years Eve concert","eventKey":"nye","eventDate":"2027-01-10T21:00:00","eventCountry":{"scEnDesc":"Jordan"}},
+  {"eventNameEn":"Abroad","eventKey":"abroad","eventDate":"2027-01-10T21:00:00","eventCountry":{"scEnDesc":"Qatar"}},
+  {"eventNameEn":"Bad date","eventKey":"bad","eventDate":"2027-02-29T21:00:00","eventCountry":{"scEnDesc":"Jordan"}},
+  {"eventNameEn":"Bad link","eventKey":"../other","eventDate":"2027-01-10T21:00:00","eventCountry":{"scEnDesc":"Jordan"}}
+]}
+'@
+$directEvents = @(ConvertFrom-EtathkaraEvents $etathkara)
+Assert-Equal 'eTathkara rejects parties, foreign events and invalid data' 2 $directEvents.Count
+Assert-Equal 'eTathkara excludes curly apostrophe New Year party' 2 @(ConvertFrom-EtathkaraEvents ($etathkara.Replace('New Years Eve', "New Year$([char]0x2019)s Eve"))).Count
+Assert-Equal 'eTathkara preserves event time rather than publication time' '19:00' $directEvents[0].time
+Assert-Equal 'eTathkara overnight event is shown on its start date' '2027-01-10' $directEvents[0].endDate
+Assert-Equal 'eTathkara keeps multi-day event range' '2027-01-14' $directEvents[1].endDate
+Assert-Equal 'eTathkara uses direct ticket link' 'https://etathkara.com/piano' $directEvents[0].url
+$badEtathkaraRejected = $false
+try { $null = @(ConvertFrom-EtathkaraEvents '{"status":false,"data":[]}') } catch { $badEtathkaraRejected = $true }
+Assert-Equal 'eTathkara rejects failed response' $true $badEtathkaraRejected
+
+$platinumUrl = 'https://jordan.platinumlist.net/event-tickets/123/piano'
+$platinumLinks = @(Get-PlatinumlistEventUrls "<html>Platinumlist <a href=`"$platinumUrl`">Piano</a><a href=`"$platinumUrl`">Again</a></html>")
+Assert-Equal 'Platinumlist deduplicates event links' 1 $platinumLinks.Count
+$platinumDetail = '<meta name="description" content="Buy tickets on 10 January 2027 at the theatre."><h1 class="event-item__name-title">Piano &amp; strings</h1><script>{"datetime":"2027-01-10 19:00","event_category":"Concerts"}</script>'
+$platinumEvent = @(ConvertFrom-PlatinumlistEventDetail $platinumDetail $platinumUrl)
+Assert-Equal 'Platinumlist verifies visible date' '2027-01-10' $platinumEvent[0].startDate
+Assert-Equal 'Platinumlist does not guess local time' '' $platinumEvent[0].time
+Assert-Equal 'Platinumlist retains event title' 'Piano & strings' $platinumEvent[0].title
+Assert-Equal 'Platinumlist excludes nightlife' 0 @(ConvertFrom-PlatinumlistEventDetail ($platinumDetail -replace 'Concerts', 'Nightlife') $platinumUrl).Count
+$gatedRejected = $false
+try { $null = @(ConvertFrom-PlatinumlistEventDetail '<html>You are now in line - Queue-it</html>' $platinumUrl) } catch { $gatedRejected = $true }
+Assert-Equal 'Platinumlist access gate reported as failure' $true $gatedRejected
+$unverifiedRejected = $false
+try { $null = @(ConvertFrom-PlatinumlistEventDetail ($platinumDetail -replace '10 January 2027', '11 January 2027') $platinumUrl) } catch { $unverifiedRejected = $true }
+Assert-Equal 'Platinumlist rejects inconsistent dates' $true $unverifiedRejected
+
+$script:ApiCache = [hashtable]::Synchronized(@{})
+function Invoke-WebRequest {
+  param($Method, $Uri, [switch]$UseBasicParsing, $TimeoutSec, $Headers)
+  if ($Uri -like '*etathkara.com*') { return @{ Content = $etathkara } }
+  if ($Uri -like '*platinumlist.net*') { return @{ Content = '<html>Queue-it: You are now in line</html>' } }
+  if ($Uri -like '*wherepicks.com*') {
+    return @{ Content = '<script type="application/ld+json">{"@type":"ItemList","numberOfItems":1}</script><article class="card" data-k="concerts"><span data-start="2027-01-10"></span><button class="save" data-t="Piano recital" data-u="/en/e/pl1/piano"></button></article>' }
+  }
+  throw 'Source unavailable'
+}
+$aggregate = Get-JordanEvents
+Assert-Equal 'direct ticketing listing wins duplicate' 'eTathkara' @($aggregate.events | Where-Object { $_.title -eq 'Piano recital' })[0].source
+Assert-Equal 'duplicate listings are suppressed' 1 @($aggregate.events | Where-Object { $_.title -eq 'Piano recital' }).Count
+Assert-Equal 'access gate surfaced as partial failure' $true ($aggregate.unavailable -contains 'Platinumlist')
+Assert-Equal 'other source failure surfaced' $true ($aggregate.unavailable -contains 'Plan Jordan')
+
+Add-Type -AssemblyName System.Security
+$posts = [pscustomobject]@{ reels = @(
+  [pscustomobject]@{ caption = 'Concert on 2027-01-10'; ownerUsername = 'organizer'; url = 'https://www.instagram.com/p/ABC_123/' },
+  [pscustomobject]@{ caption = 'DJ party'; url = 'https://www.instagram.com/p/party/' },
+  [pscustomobject]@{ caption = 'Workshop'; url = 'https://evil.example/p/bad/' },
+  [pscustomobject]@{ caption = 'Workshop from 2027-01-10 until 2027-01-12'; url = 'https://www.instagram.com/reel/XYZ/' }
+) }
+$leads = @(ConvertFrom-HasDataReels $posts 'amman events')
+Assert-Equal 'Instagram rejects parties and foreign URLs' 2 $leads.Count
+Assert-Equal 'Instagram reads popular reel creator' 'organizer' $leads[0].account
+Assert-Equal 'Instagram keeps only a possible explicit date' '2027-01-10' $leads[0].possibleDate
+Assert-Equal 'Instagram does not guess among multiple dates' '' $leads[1].possibleDate
+Assert-Equal 'Instagram recognizes explicit textual date' '2027-01-10' (@(ConvertFrom-HasDataReels ([pscustomobject]@{ reels = @([pscustomobject]@{ caption = 'Concert on 10 January 2027'; url = 'https://www.instagram.com/p/ABC/' }) }) 'amman events')[0].possibleDate)
+Assert-Equal 'Instagram does not persist captions' $null $leads[0].PSObject.Properties['caption']
+$badHasDataRejected = $false
+try { $null = @(ConvertFrom-HasDataReels ([pscustomobject]@{ error = 'failure'; reels = @() }) 'amman events') } catch { $badHasDataRejected = $true }
+Assert-Equal 'Instagram rejects invalid response' $true $badHasDataRejected
+Assert-Equal 'Instagram identifies rejected key' 'HasData rejected the key or access (HTTP 401).' (Get-HasDataFailureReason 401 $false)
+Assert-Equal 'Instagram identifies upstream failure' 'HasData reported a server error (HTTP 503).' (Get-HasDataFailureReason 503 $false)
+Assert-Equal 'Instagram identifies invalid payload' 'HasData returned an error or an unexpected response.' (Get-HasDataFailureReason 0 $true)
+$script:HasDataPath = Join-Path $env:TEMP "daybook-hasdata-test-$([guid]::NewGuid().ToString('N')).bin"
+$script:hasDataCalls = 0
+function Invoke-RestMethod {
+  param($Method, $Uri, $Headers, $TimeoutSec, $MaximumRedirection)
+  $script:hasDataCalls++
+  if ($Uri -notmatch '/scrape/instagram/popular\?keyword=') { throw 'wrong endpoint' }
+  if ($Uri -match 'keyword=jordan%20events') { throw 'request failed' }
+  return $posts
+}
+try {
+  $state = Read-HasDataState
+  $state.key = 'test-secret'
+  Write-HasDataState $state
+  $firstScan = Get-HasDataLeads
+  Assert-Equal 'Instagram attempts each keyword once' 3 $script:hasDataCalls
+  Assert-Equal 'Instagram deduplicates results from multiple keywords' 2 @($firstScan.leads).Count
+  Assert-Equal 'Instagram reports failed search' $true ([bool]($firstScan.warnings -match 'jordan events'))
+  Assert-Equal 'Instagram explains request without response' $true ([bool]($firstScan.warnings -match 'recognizable HTTP response'))
+  $secondScan = Get-HasDataLeads
+  Assert-Equal 'Instagram daily limit persists through reload' 3 $script:hasDataCalls
+  Assert-Equal 'Instagram failure remains visible' $true ([bool]($secondScan.warnings -match 'jordan events'))
+  Assert-Equal 'Instagram settings do not expose API key' $null (Get-HasDataSettings).PSObject.Properties['key']
+  $state = Read-HasDataState
+  $state.attempts = @([pscustomobject]@{ account = 'old-handle'; at = [datetime]::UtcNow.ToString('o') }) + @($state.attempts | Select-Object -First 2)
+  Write-HasDataState $state
+  $limited = Get-HasDataLeads
+  Assert-Equal 'Instagram global daily budget includes older account checks' 3 $script:hasDataCalls
+  Assert-Equal 'Instagram budget exhaustion reported' $true ([bool]($limited.warnings -match 'limit reached'))
+  Assert-Equal 'Instagram key not saved as plaintext' $false ([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($script:HasDataPath)).Contains('test-secret'))
+  $legacy = [pscustomobject]@{ key = 'old-key'; accounts = @('organizer'); attempts = @([pscustomobject]@{ account = 'organizer'; at = [datetime]::UtcNow.ToString('o') }); leads = @([pscustomobject]@{ account = 'organizer' }); failures = @('organizer') }
+  Write-HasDataState $legacy
+  $migrated = Read-HasDataState
+  Assert-Equal 'Instagram migration preserves existing key' 'old-key' $migrated.key
+  Assert-Equal 'Instagram migration preserves previous request budget' 1 @($migrated.attempts).Count
+  Assert-Equal 'Instagram migration clears account-based results' 0 @($migrated.leads).Count
+  Assert-Equal 'Instagram migration adds empty failure details' 0 @($migrated.failureDetails).Count
+} finally {
+  if (Test-Path -LiteralPath $script:HasDataPath) { Remove-Item -LiteralPath $script:HasDataPath -Force }
+}
+
+$perigonPosts = [pscustomobject]@{ status = 200; results = @(
+  [pscustomobject]@{ caption = 'Join us in Amman'; onScreenText = @('Concert on 2027-01-10'); profileHandle = 'organizer'; url = 'https://www.instagram.com/p/ABC_123/' },
+  [pscustomobject]@{ caption = ''; transcript = 'Workshop on 2027-01-11'; url = 'https://www.instagram.com/reel/XYZ/' },
+  [pscustomobject]@{ caption = 'DJ party'; url = 'https://www.instagram.com/reel/party/' },
+  [pscustomobject]@{ caption = 'Concert'; url = 'https://evil.example/p/bad/' }
+) }
+$perigonLeads = @(ConvertFrom-PerigonPosts $perigonPosts)
+Assert-Equal 'Perigon recognizes event text from images and audio' 2 $perigonLeads.Count
+Assert-Equal 'Perigon extracts possible date from image text' '2027-01-10' $perigonLeads[0].possibleDate
+Assert-Equal 'Perigon retains source handle' 'organizer' $perigonLeads[0].account
+Assert-Equal 'Perigon does not save text' $null $perigonLeads[0].PSObject.Properties['caption']
+$badPerigonRejected = $false
+try { $null = @(ConvertFrom-PerigonPosts ([pscustomobject]@{ error = 'failure'; results = @() })) } catch { $badPerigonRejected = $true }
+Assert-Equal 'Perigon rejects error response' $true $badPerigonRejected
+$script:PerigonPath = Join-Path $env:TEMP "daybook-perigon-test-$([guid]::NewGuid().ToString('N')).bin"
+$script:perigonCalls = 0
+$script:perigonFail = $false
+function Invoke-RestMethod {
+  param($Method, $Uri, $Headers, $TimeoutSec, $MaximumRedirection)
+  $script:perigonCalls++
+  if ($Uri -notmatch '^https://api\.perigon\.io/v1/social/instagram/posts\?keywords=' -or $Uri -notmatch '&keywords=' -or $Uri -notmatch '&country=JO&limit=100$') { throw 'wrong Perigon request' }
+  if ($Headers['x-api-key'] -ne 'perigon-secret') { throw 'wrong Perigon key' }
+  if ($script:perigonFail) { throw 'request failed' }
+  return $perigonPosts
+}
+try {
+  $state = Read-PerigonState
+  $state.key = 'perigon-secret'
+  Write-PerigonState $state
+  $firstPerigon = Get-PerigonLeads
+  Assert-Equal 'Perigon makes one combined request' 1 $script:perigonCalls
+  Assert-Equal 'Perigon returns matching leads' 2 @($firstPerigon.leads).Count
+  $null = Get-PerigonLeads
+  Assert-Equal 'Perigon respects the 24-hour limit' 1 $script:perigonCalls
+  Assert-Equal 'Perigon keeps existing results while limited' 2 @((Get-PerigonLeads).leads).Count
+  Assert-Equal 'Perigon settings do not expose API key' $null (Get-PerigonSettings).PSObject.Properties['key']
+  Assert-Equal 'Perigon key is not plaintext on disk' $false ([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($script:PerigonPath)).Contains('perigon-secret'))
+  $state = Read-PerigonState
+  $state.attempts = @([datetime]::UtcNow.AddHours(-25).ToString('o'))
+  Write-PerigonState $state
+  $script:perigonFail = $true
+  $failedPerigon = Get-PerigonLeads
+  Assert-Equal 'Perigon reports errors' $true ([bool]($failedPerigon.warnings -match 'Could not search'))
+  Assert-Equal 'Perigon retains saved leads on failure' 2 @($failedPerigon.leads).Count
+  $null = Get-PerigonLeads
+  Assert-Equal 'Perigon respects the limit after failure' 2 $script:perigonCalls
+  $legacyPerigon = [pscustomobject]@{ key = 'perigon-secret'; attempts = @([datetime]::UtcNow.ToString('o')); leads = @([pscustomobject]@{ url = 'https://www.instagram.com/reel/india/' }); failed = $false }
+  Write-PerigonState $legacyPerigon
+  $scopedPerigon = Get-PerigonLeads
+  Assert-Equal 'Perigon drops old unscoped results' 0 @($scopedPerigon.leads).Count
+  Assert-Equal 'Perigon respects a recent legacy attempt' 2 $script:perigonCalls
+  Assert-Equal 'Perigon explains cleared unscoped results after failure' $true ([bool]($scopedPerigon.warnings -match 'Previous results were cleared'))
+  Assert-Equal 'Perigon keeps existing key during migration' 'perigon-secret' (Read-PerigonState).key
+  $state = Read-PerigonState
+  $state.attempts = @([datetime]::UtcNow.AddHours(-25).ToString('o'))
+  Write-PerigonState $state
+  $script:perigonFail = $false
+  $rescannedPerigon = Get-PerigonLeads
+  Assert-Equal 'Perigon rescans after the limit expires' 3 $script:perigonCalls
+  Assert-Equal 'Perigon returns new scoped results' 2 @($rescannedPerigon.leads).Count
+  Assert-Equal 'Perigon clears migration warning after success' $false ([bool]($rescannedPerigon.warnings -match 'Previous results were cleared'))
+} finally {
+  if (Test-Path -LiteralPath $script:PerigonPath) { Remove-Item -LiteralPath $script:PerigonPath -Force }
+}
+
 $rss = '<rss><channel><item><title>One</title><link>https://a.test/1</link><description>&lt;b&gt;Hi&lt;/b&gt; there</description></item><item><title>No link</title></item><item><title>Two</title><link>https://a.test/2</link></item></channel></rss>'
 $items = @(ConvertFrom-RssFeed -Content $rss -Topic 'world' -Source 'Test')
 Assert-Equal 'rss skips item without link' 2 $items.Count
 Assert-Equal 'rss strips html' 'Hi there' $items[0].summary
+
+$rssMedia = '<rss xmlns:media="http://search.yahoo.com/mrss/"><channel><item><title>Iran update</title><link>https://example.test/1</link><description>Tehran news</description><media:thumbnail url="https://s.france24.com/media/test.jpg"/><source url="https://s.france24.com/media/test.jpg">Photo credit</source></item><item><title>Other</title><link>https://example.test/2</link><media:thumbnail url="https://other.example/test.jpg"/></item></channel></rss>'
+$mediaItems = @(ConvertFrom-RssFeed -Content $rssMedia -Topic 'iran' -Source 'France 24')
+Assert-Equal 'rss image kept' 'https://s.france24.com/media/test.jpg' $mediaItems[0].image
+Assert-Equal 'rss image credit kept' 'Photo credit' $mediaItems[0].imageCredit
+Assert-Equal 'other image hosts supported' 'https://other.example/test.jpg' $mediaItems[1].image
+Assert-Equal 'images work for any source' 'https://s.france24.com/media/test.jpg' (@(ConvertFrom-RssFeed -Content $rssMedia -Topic 'jordan' -Source 'Jordan News')[0].image)
+$rssImages = '<rss xmlns:media="http://search.yahoo.com/mrss/"><channel><item><title>Media</title><link>https://example.test/1</link><media:content medium="image" url="https://images.wsj.net/picture"><media:credit>Photographer</media:credit></media:content></item><item><title>Enclosure</title><link>https://example.test/2</link><media:content medium="video" url="https://cdn.example/video.mp4"/><enclosure type="image/jpeg" url="https://cdn.example/photo.jpg"/></item><item><title>HTML</title><link>https://example.test/3</link><description><![CDATA[<img src="https://cdn.example/other.jpg?x=1&amp;y=2">]]></description></item><item><title>None</title><link>https://example.test/4</link><enclosure type="audio/mpeg" url="https://cdn.example/audio.mp3"/></item></channel></rss>'
+$imageItems = @(ConvertFrom-RssFeed -Content $rssImages -Source 'Test')
+Assert-Equal 'media content image' 'https://images.wsj.net/picture' $imageItems[0].image
+Assert-Equal 'media content credit' 'Photographer' $imageItems[0].imageCredit
+Assert-Equal 'image enclosure skips video' 'https://cdn.example/photo.jpg' $imageItems[1].image
+Assert-Equal 'description image decoded' 'https://cdn.example/other.jpg?x=1&y=2' $imageItems[2].image
+Assert-Equal 'non-image enclosure omitted' '' $imageItems[3].image
+Assert-Equal 'local image rejected' '' (ConvertTo-FeedImageUrl 'https://127.0.0.1/image.jpg')
+Assert-Equal 'insecure image rejected' '' (ConvertTo-FeedImageUrl 'http://example.com/image.jpg')
+Assert-Equal 'credentials in image URL rejected' '' (ConvertTo-FeedImageUrl 'https://user@example.com/image.jpg')
+$invalidRssRejected = $false
+try { $null = @(ConvertFrom-RssFeed -Content '<html/>' -Source 'Test') } catch { $invalidRssRejected = $true }
+Assert-Equal 'invalid RSS rejected' $true $invalidRssRejected
+
+$script:BriefingCache = [hashtable]::Synchronized(@{})
+function Invoke-WebRequest { param($Method, $Uri, [switch]$UseBasicParsing, $TimeoutSec, $Headers) return @{ Content = $rssMedia } }
+$iranItems = @(Get-Briefing 'iran')
+Assert-Equal 'topic filters regional feed' 1 $iranItems.Count
+Assert-Equal 'topic keeps matching article' 'Iran update' $iranItems[0].title
+$worldItems = @(Get-Briefing 'world')
+Assert-Equal 'world retains broad feed' 2 $worldItems.Count
+$unsupportedRejected = $false
+try { $null = Get-Briefing 'other' } catch { $unsupportedRejected = $true }
+Assert-Equal 'unsupported topic rejected' $true $unsupportedRejected
+$aljazeeraItems = @(Get-NewsFeed 'aljazeera')
+Assert-Equal 'multi-source feed names publisher' 'Al Jazeera' $aljazeeraItems[0].source
+$unsupportedFeedRejected = $false
+try { $null = Get-NewsFeed 'unknown' } catch { $unsupportedFeedRejected = $true }
+Assert-Equal 'unsupported feed rejected' $true $unsupportedFeedRejected
 
 Assert-Equal 'coordinate valid' 40.7 (ConvertTo-Coordinate '40.7' -90 90)
 Assert-Equal 'coordinate out of range' '' (ConvertTo-Coordinate '95' -90 90)
@@ -75,6 +318,7 @@ function Invoke-GmailApiRequest($Uri, $Headers) {
   return @{ messages = @(@{ id = 'g1' }); nextPageToken = 'next' }
 }
 Assert-Equal 'Gmail unread pagination' 'g1,g2' (@(Get-UnreadMessageIds 'google') -join ',')
+Assert-Equal 'Second Gmail uses Gmail unread pagination' 'g1,g2' (@(Get-UnreadMessageIds 'google2') -join ',')
 function Invoke-RestMethod {
   param($Method, $Uri, $Headers, $TimeoutSec)
   if ($Uri -like '*skiptoken*') { return @{ value = @(@{ id = 'm2' }) } }
@@ -88,6 +332,166 @@ function Invoke-RestMethod {
 $invalidLinkRejected = $false
 try { $null = @(Get-UnreadMessageIds 'microsoft') } catch { $invalidLinkRejected = $true }
 Assert-Equal 'untrusted pagination link rejected' $true $invalidLinkRejected
+
+$script:ClientIds = @{ google = 'test-client'; googleSecret = 'test-secret'; microsoft = 'test-ms' }
+$script:GoogleRedirect = 'http://127.0.0.1:12345'
+$script:TokenStore = [hashtable]::Synchronized(@{ google = [pscustomobject]@{ access_token = 'first-token'; refresh_token = 'first-refresh'; expires_at = 9999999999; email = 'first@example.test' } })
+$script:AuthTransactions = [hashtable]::Synchronized(@{})
+$mockResponse = New-Object PSObject
+$mockResponse | Add-Member -NotePropertyName RedirectUrl -NotePropertyValue ''
+$mockResponse | Add-Member -MemberType ScriptMethod -Name Redirect -Value { param($url) $this.RedirectUrl = $url }
+Start-ProviderAuthorization ([pscustomobject]@{ Response = $mockResponse }) 'google2'
+Assert-Equal 'Second Gmail prompts for account selection' $true ($mockResponse.RedirectUrl -match 'prompt=consent%20select_account')
+Assert-Equal 'Second Gmail authorization records the correct slot' 'google2' (@($script:AuthTransactions.Values)[0].Provider)
+$script:AuthTransactions['teststate'] = @{ Provider = 'google2'; Verifier = 'test-verifier'; Created = [datetime]::UtcNow }
+function Invoke-ProviderTokenRequest($Provider, $Uri, $Form) {
+  Assert-Equal 'Second Gmail uses Google token endpoint' 'https://oauth2.googleapis.com/token' $Uri
+  Assert-Equal 'Second Gmail includes Google client secret' 'test-secret' $Form.client_secret
+  return @{ access_token = 'second-token'; refresh_token = 'second-refresh'; expires_in = 3600 }
+}
+function Invoke-GmailApiRequest($Uri, $Headers) {
+  Assert-Equal 'Second Gmail loads identity with its own token' 'Bearer second-token' $Headers.Authorization
+  if ($Uri -like '*/profile') { return @{ emailAddress = 'second@example.test' } }
+  return @{ messages = @(@{ id = 'message2' }) }
+}
+function Save-TokenStore {}
+$authContext = [pscustomobject]@{ Request = [pscustomobject]@{ QueryString = @{ state = 'teststate'; code = 'test-code' } } }
+Assert-Equal 'Second Gmail authorization completes in its own slot' 'google2' (Complete-ProviderAuthorization $authContext)
+Assert-Equal 'Existing Gmail token remains intact' 'first-token' $script:TokenStore.google.access_token
+Assert-Equal 'Second Gmail identity is retained' 'second@example.test' $script:TokenStore.google2.email
+function Get-AccessToken($Provider) { return [string]$script:TokenStore[$Provider].access_token }
+function Get-GmailMessageDetails($Ids, $AccessToken) {
+  Assert-Equal 'Second Gmail details use its token' 'second-token' $AccessToken
+  return @([pscustomobject]@{ id = 'message2'; payload = @{ headers = @() }; snippet = 'preview'; labelIds = @('UNREAD') })
+}
+$secondMessage = @(Get-MailMessages 'google2' 10)[0]
+Assert-Equal 'Second Gmail messages are isolated by mailbox' 'google2' $secondMessage.mailbox
+Assert-Equal 'Second Gmail message links select the connected account' 'https://mail.google.com/mail/?authuser=second%40example.test#inbox/message2' $secondMessage.url
+$script:TokenStore.google2.expires_at = 0
+function Invoke-RestMethod {
+  param($Method, $Uri, $ContentType, $Body, $TimeoutSec)
+  Assert-Equal 'Second Gmail refresh uses its own refresh token' 'second-refresh' $Body.refresh_token
+  Assert-Equal 'Second Gmail refresh includes Google client secret' 'test-secret' $Body.client_secret
+  return @{ access_token = 'refreshed-second'; expires_in = 3600 }
+}
+Assert-Equal 'Second Gmail refresh succeeds' 'refreshed-second' (Get-AccessTokenCore 'google2')
+Assert-Equal 'Second Gmail refresh retains identity' 'second@example.test' $script:TokenStore.google2.email
+Assert-Equal 'Second Gmail refresh does not change original' 'first-token' $script:TokenStore.google.access_token
+
+$probe = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+$probe.Start()
+try { $testPort = $probe.LocalEndpoint.Port } finally { $probe.Stop() }
+$oldNoBrowser = $env:DAYBOOK_NO_BROWSER
+$oldLocalAppData = $env:LOCALAPPDATA
+$testAppData = Join-Path $env:TEMP "daybook-server-test-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $testAppData | Out-Null
+$env:LOCALAPPDATA = $testAppData
+$env:DAYBOOK_NO_BROWSER = '1'
+$testStateDir = Join-Path $testAppData 'PersonalAide'
+New-Item -ItemType Directory -Path $testStateDir | Out-Null
+$fixtureTokens = '{"google":{"access_token":"one"},"google2":{"access_token":"two"}}'
+$tokenBytes = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($fixtureTokens), [Text.Encoding]::UTF8.GetBytes('PersonalAide.LocalTokens.v1'), [Security.Cryptography.DataProtectionScope]::CurrentUser)
+[IO.File]::WriteAllBytes((Join-Path $testStateDir 'tokens.bin'), $tokenBytes)
+$server = $null
+try {
+  $server = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$((Resolve-Path $serverPath).Path)`"", '-Port', "$testPort") -PassThru -WindowStyle Hidden
+  $ready = $false
+  for ($attempt = 0; $attempt -lt 40; $attempt++) {
+    Start-Sleep -Milliseconds 250
+    try {
+      $request = [Net.HttpWebRequest]::Create("http://localhost:$testPort/api/status")
+      $request.Timeout = 2000
+      $response = $request.GetResponse()
+      $response.Close()
+      $ready = $true
+      break
+    } catch { if ($server.HasExited) { break } }
+  }
+  $responses = 0
+  if ($ready) {
+    for ($i = 0; $i -lt 4; $i++) {
+      try {
+        $request = [Net.HttpWebRequest]::Create("http://localhost:$testPort/api/status")
+        $request.Timeout = 3000
+        $response = $request.GetResponse()
+        $response.Close()
+        $responses++
+      } catch { break }
+    }
+  }
+  Assert-Equal 'listener responds to consecutive requests' 4 $responses
+  if ($ready) {
+    $base = "http://localhost:$testPort"
+    $request = [Net.HttpWebRequest]::Create("$base/api/disconnect?provider=google2")
+    $request.Method = 'POST'; $request.Headers['Origin'] = $base; $request.ContentLength = 0
+    $response = $request.GetResponse(); $response.Close()
+    $request = [Net.HttpWebRequest]::Create("$base/api/status")
+    $response = $request.GetResponse()
+    $reader = New-Object IO.StreamReader($response.GetResponseStream())
+    try { $mailStatus = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose(); $response.Close() }
+    Assert-Equal 'Disconnecting second Gmail preserves first connection' $true $mailStatus.googleConnected
+    Assert-Equal 'Disconnecting second Gmail removes only its slot' $false $mailStatus.google2Connected
+    $request = [Net.HttpWebRequest]::Create("$base/api/hasdata/scan")
+    $request.Method = 'POST'; $request.ContentType = 'application/json'; $request.Headers['Origin'] = $base
+    $bytes = [Text.Encoding]::UTF8.GetBytes('{}')
+    $request.ContentLength = $bytes.Length
+    $stream = $request.GetRequestStream(); $stream.Write($bytes, 0, $bytes.Length); $stream.Close()
+    $hasDataDisabled = $false
+    try { $response = $request.GetResponse(); $response.Close() } catch [Net.WebException] { $hasDataDisabled = [int]$_.Exception.Response.StatusCode -eq 410; $_.Exception.Response.Close() }
+    Assert-Equal 'HasData scan is disabled' $true $hasDataDisabled
+    $request = [Net.HttpWebRequest]::Create("$base/api/hasdata/settings")
+    $hasDataSettingsDisabled = $false
+    try { $response = $request.GetResponse(); $response.Close() } catch [Net.WebException] { $hasDataSettingsDisabled = [int]$_.Exception.Response.StatusCode -eq 410; $_.Exception.Response.Close() }
+    Assert-Equal 'HasData settings are disabled' $true $hasDataSettingsDisabled
+    $request = [Net.HttpWebRequest]::Create("$base/api/perigon/settings")
+    $request.Method = 'POST'; $request.ContentType = 'application/json'; $request.Headers['Origin'] = $base
+    $perigonBytes = [Text.Encoding]::UTF8.GetBytes('{"key":"fake-perigon-key"}')
+    $request.ContentLength = $perigonBytes.Length
+    $stream = $request.GetRequestStream(); $stream.Write($perigonBytes, 0, $perigonBytes.Length); $stream.Close()
+    $response = $request.GetResponse(); $response.Close()
+    $request = [Net.HttpWebRequest]::Create("$base/api/perigon/settings")
+    $response = $request.GetResponse()
+    $reader = New-Object IO.StreamReader($response.GetResponseStream())
+    try { $perigonJson = $reader.ReadToEnd(); $savedPerigon = $perigonJson | ConvertFrom-Json } finally { $reader.Dispose(); $response.Close() }
+    Assert-Equal 'Perigon settings route saves configuration' $true $savedPerigon.configured
+    Assert-Equal 'Perigon settings route never returns secret' $false $perigonJson.Contains('fake-perigon-key')
+    $request = [Net.HttpWebRequest]::Create("$base/api/perigon/settings")
+    $request.Method = 'POST'; $request.ContentType = 'application/json'; $request.Headers['Origin'] = 'http://example.test'
+    $disconnectBytes = [Text.Encoding]::UTF8.GetBytes('{"disconnect":true}')
+    $request.ContentLength = $disconnectBytes.Length
+    $stream = $request.GetRequestStream(); $stream.Write($disconnectBytes, 0, $disconnectBytes.Length); $stream.Close()
+    $perigonForeignRejected = $false
+    try { $response = $request.GetResponse(); $response.Close() } catch [Net.WebException] { $perigonForeignRejected = [int]$_.Exception.Response.StatusCode -eq 403; $_.Exception.Response.Close() }
+    Assert-Equal 'Perigon settings reject foreign origin' $true $perigonForeignRejected
+    $request = [Net.HttpWebRequest]::Create("$base/api/perigon/settings")
+    $request.Method = 'POST'; $request.ContentType = 'application/json'; $request.Headers['Origin'] = $base
+    $request.ContentLength = $disconnectBytes.Length
+    $stream = $request.GetRequestStream(); $stream.Write($disconnectBytes, 0, $disconnectBytes.Length); $stream.Close()
+    $response = $request.GetResponse(); $response.Close()
+    $request = [Net.HttpWebRequest]::Create("$base/api/perigon/settings")
+    $response = $request.GetResponse()
+    $reader = New-Object IO.StreamReader($response.GetResponseStream())
+    try { $disconnectedPerigon = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose(); $response.Close() }
+    Assert-Equal 'Perigon disconnect removes key' $false $disconnectedPerigon.configured
+  }
+} finally {
+  if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
+  $env:DAYBOOK_NO_BROWSER = $oldNoBrowser
+  $env:LOCALAPPDATA = $oldLocalAppData
+  $testState = Join-Path $testAppData 'PersonalAide\hasdata.bin'
+  if (Test-Path -LiteralPath $testState) { Remove-Item -LiteralPath $testState -Force }
+  $testState = Join-Path $testAppData 'PersonalAide\perigon.bin'
+  if (Test-Path -LiteralPath $testState) { Remove-Item -LiteralPath $testState -Force }
+  $testState = Join-Path $testAppData 'PersonalAide\tokens.bin'
+  if (Test-Path -LiteralPath $testState) { Remove-Item -LiteralPath $testState -Force }
+  $testStateDir = Join-Path $testAppData 'PersonalAide'
+  if (Test-Path -LiteralPath $testStateDir) { Remove-Item -LiteralPath $testStateDir -Force }
+  foreach ($subdir in @('Microsoft\Windows\Caches', 'Microsoft\Windows', 'Microsoft')) {
+    $testSubdir = Join-Path $testAppData $subdir
+    if (Test-Path -LiteralPath $testSubdir) { Remove-Item -LiteralPath $testSubdir -Force }
+  }
+  Remove-Item -LiteralPath $testAppData -Force
+}
 
 if ($failures -gt 0) { Write-Host "$failures test(s) failed"; exit 1 }
 Write-Host 'All server tests passed'
