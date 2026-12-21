@@ -32,6 +32,7 @@ button:focus-visible, a:focus-visible, textarea:focus-visible, input:focus-visib
 .nav-item.active { background: var(--pale-green); color: var(--deep-green); font-weight: 700; }
 .nav-icon { width: 19px; text-align: center; font-size: 18px; }
 .nav-count { margin-left: auto; display: grid; min-width: 20px; height: 20px; place-items: center; padding: 0 5px; border-radius: 7px; background: #eff1ed; color: #6b7772; font-size: 10px; font-weight: 750; }
+.nav-count[hidden] { display: none; }
 .sidebar-bottom { margin-top: auto; }
 .privacy-card { margin: 0 4px 16px; padding: 15px 14px 13px; border: 1px solid #edf0ea; border-radius: 11px; background: #f6f7f3; }
 .privacy-icon { display: block; margin-bottom: 8px; color: var(--green); font-size: 20px; }
@@ -98,6 +99,8 @@ h3 { margin-bottom: 0; font-size: 14px; font-weight: 650; letter-spacing: -.15px
 .inbox-brief .section-heading { margin-bottom: 6px; }
 .mail-list { display: grid; }
 .mail-row { display: grid; grid-template-columns: minmax(100px, .75fr) minmax(0, 1.8fr) minmax(105px, auto); gap: 16px; align-items: start; padding: 14px 1px; border-bottom: 1px solid #eff0eb; cursor: pointer; }
+.mail-select-checkbox { width: 16px; height: 16px; margin: 0; accent-color: #2f725c; cursor: pointer; }
+.mail-select-checkbox:disabled { cursor: default; }
 .mail-row:last-child { border-bottom: 0; }
 .mail-row:hover { background: #fbfcf9; }
 .mail-row:focus-visible { outline: 3px solid rgba(47, 114, 92, .3); }
@@ -148,11 +151,13 @@ h3 { margin-bottom: 0; font-size: 14px; font-weight: 650; letter-spacing: -.15px
 .source-badge { background: #edf2eb; color: #5a7865; }
 .provider-tabs { margin: 0 0 16px; }
 .provider-tab { padding: 11px 13px 13px; font-size: 12px; }
+.provider-unread { display: inline-flex; margin-left: 5px; padding: 2px 6px; border-radius: 8px; background: #e6eee8; color: #214f42; font-size: 10px; white-space: nowrap; }
+.provider-unread[hidden] { display: none; }
 .inbox-panel { padding: 0 24px; border: 1px solid #e8e9e2; border-radius: 10px; background: var(--card); box-shadow: var(--shadow); }
 .connection-callout { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 60px; padding: 12px 0; border-bottom: 1px solid var(--line); color: #66736c; font-size: 11px; }
 .connection-callout p { margin: 0; }
 .connected-label { color: var(--green); font-weight: 700; }
-.full-mail-list .mail-row { grid-template-columns: minmax(140px, .65fr) minmax(0, 1.8fr) minmax(130px, auto); padding: 17px 1px; }
+.full-mail-list .mail-row { grid-template-columns: 18px minmax(140px, .65fr) minmax(0, 1.8fr) minmax(130px, auto); padding: 17px 1px; }
 .full-mail-list .mail-summary p { white-space: normal; }
 .briefing-layout { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(250px, .7fr); gap: 18px; align-items: start; }
 .briefing-tabs { margin: 0 0 17px; }
@@ -246,8 +251,10 @@ code { padding: 2px 4px; border-radius: 3px; background: #eeefe9; font-size: 10p
   .daily-layout, .briefing-layout, .career-layout, .study-layout, .settings-grid { grid-template-columns: 1fr; }
   .brief-section, .side-section, .lead-brief { padding: 18px; }
   .day-column { gap: 12px; }
-  .mail-row, .full-mail-list .mail-row { grid-template-columns: minmax(85px, .7fr) minmax(0, 1.5fr); gap: 8px 11px; }
+  .mail-row { grid-template-columns: minmax(85px, .7fr) minmax(0, 1.5fr); gap: 8px 11px; }
+  .full-mail-list .mail-row { grid-template-columns: 18px minmax(85px, .7fr) minmax(0, 1.5fr); }
   .mail-meta { grid-column: 1 / -1; justify-content: flex-start; }
+  .full-mail-list .mail-meta { grid-column: 2 / -1; }
   .inbox-panel { padding: 0 15px; }
   .connection-callout { align-items: flex-start; flex-direction: column; padding: 14px 0; }
   .privacy-settings { grid-column: auto; }
@@ -257,3 +264,76 @@ code { padding: 2px 4px; border-radius: 3px; background: #eeefe9; font-size: 10p
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.skip-link { position: absolute; left: 8px; top: -48px; z-index: 10; padding: 10px 14px; border-radius: 6px; background: var(--deep-green); color: #fff; }
+.skip-link:focus { top: 8px; }
+.main-area:focus { outline: none; }
+input:focus-visible, button:focus-visible, a:focus-visible { outline: 3px solid rgba(47, 114, 92, .5); }
+.mail-updated { margin: 0 0 12px; color: var(--muted); font-size: 11px; }
+.mail-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.mail-row.is-unread .mail-subject, .mail-row.is-unread strong { font-weight: 760; }
+.mail-row.is-clickable { cursor: pointer; }
+.unread-badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 8px; background: var(--green); color: #fff; font-size: 9px; font-weight: 700; letter-spacing: .4px; vertical-align: middle; }
+.mail-link { color: inherit; text-decoration: none; }
+.mail-link:hover { text-decoration: underline; }
+.show-more { display: block; margin: 14px auto; }
+.task-actions { display: flex; gap: 4px; margin-left: auto; }
+.task-actions button { padding: 2px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; font-size: 11px; }
+.task-actions button:hover { color: var(--ink); text-decoration: underline; }
+.task-edit { flex: 1; min-height: 30px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); }
+.task-add-form { display: flex; gap: 8px; margin-top: 14px; }
+.task-add-form input, .job-form input, .weather-settings input[type="text"] { flex: 1; min-height: 38px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--ink); }
+.job-form input { width: 100%; }
+.job-results { margin-top: 16px; }
+.job-results .news-item h3 { margin: 0 0 4px; font-size: 13px; }
+.job-results a { color: var(--green); }
+.location-results { display: grid; gap: 6px; margin-top: 10px; }
+.location-option { padding: 9px 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--ink); cursor: pointer; text-align: left; }
+.location-option:hover { border-color: var(--green); }
+.file-button { cursor: pointer; }
+.theme-toggle { white-space: nowrap; }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --ink: #e7ebe8;
+    --muted: #b6c4bc;
+    --soft: #b6c4bc;
+    --line: #2f3633;
+    --canvas: #141716;
+    --card: #1c211f;
+    --green: #6fb79b;
+    --deep-green: #2f725c;
+    --pale-green: #233029;
+    --orange: #d99a70;
+    --lavender: #2a2838;
+    --shadow: none;
+  }
+  :root[data-theme="dark"] :is(.sidebar, .privacy-card, .button-outline, .mail-row:hover, .nav-item:hover, textarea, .client-id-form input, .role-aside, .briefing-aside, .integrity-note, .career-nudge, .brief-section, .side-section, .inbox-panel, .inline-error, .progress-track, code, .avatar, .button.is-disabled, .button[aria-disabled="true"]) { background: var(--card); border-color: var(--line); color: var(--ink); }
+  :root[data-theme="dark"] :is(.nav-item, .nav-label, .eyebrow, .oauth-setup details, .weather-next) { color: var(--muted); }
+  :root[data-theme="dark"] .nav-item.active { color: var(--ink); }
+  :root[data-theme="dark"] :is(.status-tag, .source-badge) { background: #2b2a24; color: #d8b58f; }
+  :root[data-theme="dark"] :is(.news-item, .task-row, .oauth-setup details, .weather-next) { border-color: var(--line); }
+  :root[data-theme="dark"] .progress-track { background: #2a312e; }
+  :root[data-theme="dark"] .inline-error { background: #2d2220; color: #e0b2a3; }
+  :root[data-theme="dark"] .button-dark { color: #fff; }
+  :root[data-theme="dark"] :is(.brand-period, .brand-mark) { color: #fff; }
+  :root[data-theme="dark"] .brand-period { color: var(--green); }
+  :root[data-theme="dark"] .task-row input { border-color: #46504b; }
+  :root[data-theme="dark"] .topbar { background: var(--card); }
+  :root[data-theme="dark"] :is(.news-item h3 a, .news-item .unlinked-title, .mail-sender, .mail-summary strong, .temperature, .task-copy strong, .progress-label strong, .breadcrumbs strong, label, .oauth-setup summary, .credential-summary) { color: var(--ink); }
+  :root[data-theme="dark"] :is(.breadcrumbs, .breadcrumbs span, .local-status, .topic-tab, .provider-tab, .news-summary, .news-meta, .source-note, .loading-note, .empty-note, .mail-summary p, .mail-meta, .weather-condition, .weather-details, .tiny-note, .task-copy small, .task-row.is-complete .task-copy strong, .progress-label, .career-nudge p:not(.eyebrow), .privacy-footnote, .connection-callout, .briefing-aside p:not(.eyebrow), .local-note span, .provider-card p:not(.eyebrow), .provider-state, .disconnect-status, .oauth-setup > p:not(.eyebrow), .oauth-setup ol, .credentials-note, .privacy-settings p:not(.eyebrow)) { color: var(--muted); }
+  :root[data-theme="dark"] :is(.topic-tab.selected, .provider-tab.selected, .connected-label, .provider-state.is-connected, .text-button, .job-results a) { color: #9bd5bb; }
+  :root[data-theme="dark"] :is(.text-button:hover, .news-item h3 a:hover, .job-results a:hover) { color: #c2ead5; }
+  :root[data-theme="dark"] :is(.nav-item.active, .nav-item.active:hover) { background: #30453b; color: #eff8f2; }
+  :root[data-theme="dark"] .nav-count { background: #30453b; color: #eff8f2; }
+  :root[data-theme="dark"] .provider-unread { background: #30453b; color: #eff8f2; }
+  :root[data-theme="dark"] :is(.button-dark, .unread-badge, .brand-mark) { background: #275e4c; color: #fff; }
+  :root[data-theme="dark"] .button-dark:hover { background: #34745d; }
+  :root[data-theme="dark"] .task-row input:checked { background: #275e4c; border-color: #80bda1; }
+  :root[data-theme="dark"] :is(.save-status.save-error, .disconnect-button, .danger-button, .inline-error-text) { color: #f0b5a5; }
+  :root[data-theme="dark"] .round-icon.lavender { color: #d3caef; }
+  :root[data-theme="dark"] .round-icon.mint { background: #30453b; color: #b6e2ca; }
+  :root[data-theme="dark"] .local-note { background: #29332e; }
+  :root[data-theme="dark"] :is(input, textarea)::placeholder { color: #aab9b1; opacity: 1; }
+  :root[data-theme="dark"] :is(button, a, input, textarea):focus-visible { outline-color: #a8e1c4; }

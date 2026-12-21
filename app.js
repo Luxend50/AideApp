@@ -1,15 +1,46 @@
-const storageKeys = {
-  tasks: 'daybook-study-tasks',
-  experience: 'daybook-career-experience',
-  goals: 'daybook-career-goals',
-  notes: 'daybook-study-notes'
-};
+import { requestJson } from './js/api.js';
+import { formatDate, formatAge, friendlyError } from './js/format.js';
+import { createRequestTracker } from './js/guard.js';
+import { createMailCache } from './js/mail-cache.js';
+import { createStore, STORAGE_KEYS } from './js/store.js';
+import { createUnreadCounts } from './js/unread-counts.js';
+import { createLocalMailRead } from './js/local-mail-read.js';
 
-const starterTasks = [
-  { id: 'review', label: 'Review this week’s course materials' },
-  { id: 'discussion', label: 'Draft a note for the class discussion' },
-  { id: 'reflect', label: 'Write down one question to revisit' }
-];
+const themeKey = 'daybook-theme';
+const themeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+const themeButton = document.getElementById('theme-toggle');
+let themeChoice = localStorage.getItem(themeKey);
+if (themeChoice !== 'dark' && themeChoice !== 'light') themeChoice = null;
+function applyTheme() {
+  const dark = themeChoice ? themeChoice === 'dark' : themeQuery.matches;
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  themeButton.textContent = dark ? 'Light mode' : 'Dark mode';
+}
+themeButton.addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  try {
+    localStorage.setItem(themeKey, next);
+    themeChoice = next;
+    applyTheme();
+  } catch {
+    window.alert('Could not save your theme preference in this browser.');
+  }
+});
+themeQuery.addEventListener('change', () => { if (!themeChoice) applyTheme(); });
+applyTheme();
+
+const storageKeys = STORAGE_KEYS;
+const store = createStore();
+const unreadCounts = createUnreadCounts();
+const localMailRead = createLocalMailRead(localStorage);
+const unreadSnapshots = new Map();
+const unreadRequests = new Map();
+const selectedMessages = new Set();
+let mailboxLoading = false;
+const startRequest = createRequestTracker();
+const NEWS_REFRESH_MS = 10 * 60 * 1000;
+const MAIL_PAGE_SIZE = 10;
+const MAIL_MAX = 30;
 const topicLabels = { world: 'World', 'middle-east': 'Middle East', jordan: 'Jordan' };
 let connectionStatus = {
   googleConnected: false,
@@ -22,15 +53,6 @@ let selectedProvider = localStorage.getItem('daybook-selected-provider') || 'goo
 let selectedOverviewTopic = 'world';
 let selectedBriefingTopic = 'world';
 
-function readStoredJson(key, fallback) {
-  try {
-    const stored = localStorage.getItem(key);
-    return stored ? JSON.parse(stored) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
 function makeElement(tag, className, text) {
   const element = document.createElement(tag);
   if (className) element.className = className;
@@ -38,25 +60,15 @@ function makeElement(tag, className, text) {
   return element;
 }
 
-async function requestJson(path) {
-  const response = await fetch(path, { headers: { Accept: 'application/json' }, cache: 'no-store' });
-  let data;
-  try {
-    data = await response.json();
-  } catch {
-    throw new Error(`The local service returned an unreadable response (${response.status}).`);
-  }
-  if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);
-  return data;
-}
-
 function setLoading(container, message) {
   container.replaceChildren(makeElement('p', 'loading-note', message));
 }
 
-function setError(container, message, retryAction) {
+function setError(container, subject, error, retryAction) {
+  const { message, settings } = friendlyError(error, subject);
   container.replaceChildren();
   const box = makeElement('div', 'inline-error');
+  box.setAttribute('role', 'alert');
   box.append(makeElement('p', '', message));
   if (retryAction) {
     const retry = makeElement('button', 'text-button', 'Try again');
@@ -64,18 +76,15 @@ function setError(container, message, retryAction) {
     retry.addEventListener('click', retryAction);
     box.append(retry);
   }
+  if (settings) {
+    const open = makeElement('button', 'text-button', 'Open settings');
+    open.type = 'button';
+    open.addEventListener('click', () => showPage('settings'));
+    box.append(open);
+  }
   container.append(box);
 }
 
-function formatDate(value) {
-  if (!value) return '';
-  const dateValue = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(value);
-  const parsed = dateValue
-    ? new Date(`${dateValue[1]}-${dateValue[2]}-${dateValue[3]}T${dateValue[4]}:${dateValue[5]}:${dateValue[6]}Z`)
-    : new Date(value);
-  if (Number.isNaN(parsed.getTime())) return value;
-  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(parsed);
-}
 
 function renderNews(container, articles, emptyMessage) {
   container.replaceChildren();
@@ -106,20 +115,28 @@ function renderNews(container, articles, emptyMessage) {
   });
 }
 
-async function loadBriefing(topic, container, buttonSelector, currentButton, labelId) {
+async function loadBriefing(topic, container, buttonSelector, currentButton, labelId, silent = false) {
+  const isCurrent = startRequest(container);
   if (currentButton) {
-    document.querySelectorAll(buttonSelector).forEach(button => button.classList.toggle('selected', button === currentButton));
+    document.querySelectorAll(buttonSelector).forEach(button => {
+      const selected = button === currentButton;
+      button.classList.toggle('selected', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    });
   }
-  setLoading(container, `Loading ${topicLabels[topic]} headlines…`);
+  if (!silent) setLoading(container, `Loading ${topicLabels[topic]} headlines…`);
   if (labelId) {
     document.getElementById(labelId).textContent = `${topicLabels[topic].toUpperCase()} HEADLINES`;
     document.getElementById('briefing-source').textContent = topic === 'jordan' ? 'Jordan News' : 'BBC News';
   }
   try {
     const result = await requestJson(`/api/briefing?topic=${encodeURIComponent(topic)}`);
+    if (!isCurrent()) return;
     renderNews(container, result.articles, 'No recent headlines were returned for this topic.');
   } catch (error) {
-    setError(container, `Headlines could not be loaded: ${error.message}`, () => loadBriefing(topic, container, buttonSelector, currentButton, labelId));
+    if (!isCurrent()) return;
+    if (silent && container.querySelector('.news-item')) return;
+    setError(container, 'Headlines', error, () => loadBriefing(topic, container, buttonSelector, currentButton, labelId));
   }
 }
 
@@ -133,11 +150,21 @@ function weatherDescription(code) {
   return descriptions[code] || 'Current conditions';
 }
 
-async function loadWeather() {
+function updateLocationLabels() {
+  const location = store.getLocation();
+  const label = [location.name, location.region].filter(Boolean).join(', ').toUpperCase();
+  document.getElementById('weather-eyebrow').textContent = label;
+  document.getElementById('location-current').textContent = [location.name, location.region].filter(Boolean).join(', ');
+}
+
+async function loadWeather(silent = false) {
   const container = document.getElementById('weather-content');
-  setLoading(container, 'Loading local forecast…');
+  const isCurrent = startRequest(container);
+  if (!silent) setLoading(container, 'Loading local forecast…');
+  const location = store.getLocation();
   try {
-    const result = await requestJson('/api/weather');
+    const result = await requestJson(`/api/weather?lat=${location.latitude}&lon=${location.longitude}`);
+    if (!isCurrent()) return;
     const current = result.weather.current;
     if (!current || current.temperature_2m === undefined) throw new Error('Weather data is incomplete.');
     container.replaceChildren();
@@ -154,48 +181,95 @@ async function loadWeather() {
       container.append(nextDay);
     }
   } catch (error) {
-    setError(container, `Weather could not be loaded: ${error.message}`, loadWeather);
+    if (!isCurrent()) return;
+    if (silent && container.querySelector('.temperature')) return;
+    setError(container, 'Weather', error, () => loadWeather());
+  }
+}
+
+function safeUrl(value) {
+  try {
+    const url = new URL(value);
+    return ['https:', 'http:'].includes(url.protocol) ? url.href : null;
+  } catch {
+    return null;
   }
 }
 
 function renderMailList(container, messages, emptyMessage) {
   container.replaceChildren();
+  const selectable = container.id === 'all-emails';
+  if (selectable) {
+    const available = new Set((Array.isArray(messages) ? messages : []).filter(message =>
+      message.isRead === false && !localMailRead.ids(selectedProvider).has(message.id)
+    ).map(message => message.id));
+    for (const id of selectedMessages) if (!available.has(id)) selectedMessages.delete(id);
+    updateSelectionButton();
+  }
   if (!Array.isArray(messages) || messages.length === 0) {
     container.append(makeElement('p', 'empty-note', emptyMessage));
     return;
   }
   messages.forEach(message => {
-    const row = makeElement('article', 'mail-row');
+    const provider = message.provider === 'Gmail' ? 'google' : message.provider === 'Outlook' ? 'microsoft' : null;
+    const unread = message.isRead === false && !(provider && localMailRead.ids(provider).has(message.id));
+    const row = makeElement('article', `mail-row${unread ? ' is-unread' : ''}`);
+    row.dataset.mailProvider = provider || '';
+    row.dataset.mailId = message.id || '';
+    if (selectable) {
+      const checkbox = makeElement('input', 'mail-select-checkbox');
+      checkbox.type = 'checkbox';
+      checkbox.checked = selectedMessages.has(message.id);
+      checkbox.disabled = !unread || !provider || !message.id;
+      checkbox.setAttribute('aria-label', `Select ${message.subject || '(no subject)'}`);
+      checkbox.title = unread ? 'Select message' : 'Already read in Daybook';
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) selectedMessages.add(message.id);
+        else selectedMessages.delete(message.id);
+        updateSelectionButton();
+      });
+      row.append(checkbox);
+    }
     const sender = makeElement('div', 'mail-sender', message.from || 'Unknown sender');
     const body = makeElement('div', 'mail-summary');
-    body.append(makeElement('strong', '', message.subject || '(no subject)'), makeElement('p', '', message.preview || 'No preview available.'));
+    const subjectText = message.subject || '(no subject)';
+    const href = safeUrl(message.url);
+    const subject = makeElement('strong');
+    if (href) {
+      const link = makeElement('a', 'mail-link', subjectText);
+      link.href = href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      subject.append(link);
+    } else {
+      subject.textContent = subjectText;
+    }
+    if (unread) subject.append(makeElement('span', 'unread-badge', 'Unread'));
+    body.append(subject, makeElement('p', '', message.preview || 'No preview available.'));
     const meta = makeElement('div', 'mail-meta');
     meta.append(makeElement('span', '', message.provider || ''), makeElement('time', '', formatDate(message.received)));
     row.append(sender, body, meta);
-    if (message.url) {
-      try {
-        const url = new URL(message.url);
-        if (['https:', 'http:'].includes(url.protocol)) {
-          row.tabIndex = 0;
-          row.setAttribute('role', 'link');
-          row.setAttribute('aria-label', `Open email: ${message.subject || 'no subject'}`);
-          row.addEventListener('click', event => {
-            if (event.target.closest('a')) return;
-            window.open(url.href, '_blank', 'noopener,noreferrer');
-          });
-          row.addEventListener('keydown', event => {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault();
-              window.open(url.href, '_blank', 'noopener,noreferrer');
-            }
-          });
-        }
-      } catch {
-        // A missing or malformed message link leaves the preview readable.
-      }
+    if (href) {
+      row.classList.add('is-clickable');
+      row.addEventListener('click', event => {
+        if (event.target.closest('a, input')) return;
+        window.open(href, '_blank', 'noopener,noreferrer');
+      });
     }
     container.append(row);
   });
+}
+
+function updateSelectionButton() {
+  const button = document.getElementById('mark-selected-read');
+  button.disabled = mailboxLoading || selectedMessages.size === 0;
+  button.textContent = selectedMessages.size ? `Mark selected as read (${selectedMessages.size})` : 'Mark selected as read';
+}
+
+function clearMailSelection() {
+  selectedMessages.clear();
+  document.querySelectorAll('#all-emails .mail-select-checkbox').forEach(checkbox => { checkbox.checked = false; });
+  updateSelectionButton();
 }
 
 function providerConnected(provider) {
@@ -252,7 +326,7 @@ function updateConnectionViews() {
   const indicator = makeElement('i');
   status.append(indicator, document.createTextNode(count ? `${count} mailbox${count > 1 ? 'es' : ''} connected` : 'Local app · no mailbox connected'));
   indicator.className = count ? 'connected' : '';
-  document.getElementById('inbox-count').hidden = count === 0;
+  updateUnreadBadge();
 
   ['google', 'microsoft'].forEach(provider => {
     const label = provider === 'google' ? 'google' : 'microsoft';
@@ -313,8 +387,18 @@ async function disconnectMailbox(provider) {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || `Could not disconnect ${providerName(provider)} (${response.status}).`);
+    mailCache.clear(provider);
+    unreadCounts.clear(provider);
+    unreadSnapshots.delete(provider);
+    unreadRequests.delete(provider);
     await loadStatus();
-    status.textContent = `${providerName(provider)} disconnected on this device. Revoke Daybook separately in your account settings to remove its authorization.`;
+    try {
+      localMailRead.clear(provider);
+      status.textContent = `${providerName(provider)} disconnected on this device. Revoke Daybook separately in your account settings to remove its authorization.`;
+    } catch (error) {
+      status.classList.add('save-error');
+      status.textContent = `Disconnected, but could not clear local read marks: ${error.message}`;
+    }
     renderMailboxState();
     await Promise.all([
       loadOverviewMail(),
@@ -458,25 +542,112 @@ function renderMailboxState() {
   container.append(link);
 }
 
-async function loadMailbox(provider, container) {
+// Mail is fetched once per page session; Refresh, retry and "Show more" are the only ways to refetch.
+const mailCache = createMailCache(async (provider, limit) => {
+  const finish = unreadCounts.start(provider);
+  const request = {};
+  unreadRequests.set(provider, request);
+  unreadSnapshots.delete(provider);
+  updateUnreadBadge();
+  try {
+    const result = await requestJson(`/api/messages?provider=${encodeURIComponent(provider)}&limit=${limit}`);
+    if (unreadRequests.get(provider) === request && Array.isArray(result.unreadIds) && result.unreadIds.every(id => typeof id === 'string')) {
+      const ids = [...new Set(result.unreadIds)];
+      const readIds = localMailRead.ids(provider);
+      unreadSnapshots.set(provider, ids);
+      finish(ids.filter(id => !readIds.has(id)).length);
+    } else {
+      finish(null);
+    }
+    updateUnreadBadge();
+    return result.messages || [];
+  } catch (error) {
+    finish(null);
+    updateUnreadBadge();
+    throw error;
+  }
+});
+
+function updateUnreadBadge() {
+  const badge = document.getElementById('inbox-count');
+  const providers = ['google', 'microsoft'].filter(providerConnected);
+  const summary = unreadCounts.summary(providers);
+  badge.hidden = summary.status === 'empty' || summary.status === 'pending' || (summary.status === 'ready' && summary.count === 0);
+  const description = summary.status === 'error'
+    ? 'Unread count unavailable. Refresh the daily brief to try again.'
+    : `${summary.count} unread inbox message${summary.count === 1 ? '' : 's'} across connected mailboxes`;
+  badge.textContent = summary.status === 'error' ? '!' : String(summary.count ?? '');
+  badge.setAttribute('aria-label', description);
+  badge.title = description;
+
+  ['google', 'microsoft'].forEach(provider => {
+    const providerBadge = document.getElementById(`${provider}-unread`);
+    const state = unreadCounts.summary(providerConnected(provider) ? [provider] : []);
+    providerBadge.hidden = state.status === 'empty' || state.status === 'pending';
+    const label = state.status === 'error'
+      ? 'Unread count unavailable. Refresh this inbox to try again.'
+      : `${state.count} unread inbox message${state.count === 1 ? '' : 's'}`;
+    providerBadge.textContent = state.status === 'error' ? '!' : `${state.count ?? ''} unread`;
+    providerBadge.setAttribute('aria-label', label);
+    providerBadge.title = label;
+  });
+  const selected = unreadCounts.summary(providerConnected(selectedProvider) ? [selectedProvider] : []);
+  document.getElementById('mark-all-read').disabled = selected.status !== 'ready' || selected.count === 0;
+}
+
+function updateMailStamp() {
+  const stamp = document.getElementById('mail-updated');
+  const at = mailCache.fetchedAt(selectedProvider);
+  stamp.textContent = at && providerConnected(selectedProvider)
+    ? `${providerName(selectedProvider)} updated ${formatAge(at)}`
+    : '';
+}
+
+function appendShowMore(container, provider, shown) {
+  const limit = mailCache.limit(provider);
+  if (shown < limit || limit >= MAIL_MAX) return;
+  const more = makeElement('button', 'button button-outline show-more', 'Show more messages');
+  more.type = 'button';
+  more.addEventListener('click', () => loadMailbox(provider, container, false, Math.min(limit + MAIL_PAGE_SIZE * 2, MAIL_MAX)));
+  container.append(more);
+}
+
+async function loadMailbox(provider, container, force = false, limit = MAIL_PAGE_SIZE) {
   if (!providerConnected(provider)) {
+    clearMailSelection();
+    mailboxLoading = false;
+    updateSelectionButton();
+    startRequest(container);
     container.replaceChildren();
     renderMailboxState();
+    updateMailStamp();
     container.append(makeElement('p', 'empty-note', providerConfigured(provider)
       ? 'Connect this mailbox to see recent messages.'
       : providerSetupMessage(provider)));
     return;
   }
-  setLoading(container, `Loading recent ${providerName(provider)} messages…`);
+  const isCurrent = startRequest(container);
+  const cached = !force && mailCache.has(provider) && mailCache.limit(provider) >= limit;
+  if (force) clearMailSelection();
+  mailboxLoading = true;
+  updateSelectionButton();
+  if (!cached) setLoading(container, `Loading recent ${providerName(provider)} messages…`);
   try {
-    const result = await requestJson(`/api/messages?provider=${encodeURIComponent(provider)}`);
-    renderMailList(container, result.messages, 'No recent messages were found in this inbox.');
+    const messages = await mailCache.get(provider, { force, limit });
+    if (!isCurrent()) return;
+    mailboxLoading = false;
+    renderMailList(container, messages, 'No recent messages were found in this inbox.');
+    appendShowMore(container, provider, messages.length);
+    updateMailStamp();
   } catch (error) {
-    setError(container, `Messages could not be loaded: ${error.message}`, () => loadMailbox(provider, container));
+    if (!isCurrent()) return;
+    mailboxLoading = false;
+    clearMailSelection();
+    setError(container, 'Messages', error, () => loadMailbox(provider, container, true));
   }
 }
 
-async function loadOverviewMail() {
+async function loadOverviewMail(force = false) {
   const container = document.getElementById('overview-emails');
   const providers = ['google', 'microsoft'].filter(providerConnected);
   if (!providers.length) {
@@ -490,15 +661,16 @@ async function loadOverviewMail() {
     container.append(row);
     return;
   }
+  const isCurrent = startRequest(container);
   setLoading(container, 'Loading recent messages…');
   const results = await Promise.all(providers.map(async provider => {
     try {
-      const result = await requestJson(`/api/messages?provider=${encodeURIComponent(provider)}`);
-      return result.messages || [];
+      return await mailCache.get(provider, { force });
     } catch (error) {
-      return [{ error: `${providerName(provider)}: ${error.message}` }];
+      return [{ error: `${providerName(provider)}: ${friendlyError(error, 'Mail').message}` }];
     }
   }));
+  if (!isCurrent()) return;
   const allMessages = results.flat();
   const errors = allMessages.filter(message => message.error);
   const messages = allMessages.filter(message => !message.error)
@@ -511,38 +683,101 @@ async function loadOverviewMail() {
 
 function renderTasks(containerId, compact) {
   const container = document.getElementById(containerId);
-  const checkedTasks = readStoredJson(storageKeys.tasks, []);
+  const tasks = store.getTasks();
   container.replaceChildren();
-  starterTasks.forEach(task => {
-    const label = makeElement('label', `task-row${checkedTasks.includes(task.id) ? ' is-complete' : ''}`);
+  if (!tasks.length) {
+    container.append(makeElement('p', 'empty-note', compact ? 'No study tasks yet.' : 'No tasks yet. Add your first one below.'));
+    return;
+  }
+  tasks.forEach(task => {
+    if (compact) {
+      const label = makeElement('label', `task-row${task.done ? ' is-complete' : ''}`);
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = task.done;
+      checkbox.dataset.task = task.id;
+      const copy = makeElement('span', 'task-copy');
+      copy.append(makeElement('strong', '', task.label));
+      label.append(checkbox, copy);
+      container.append(label);
+      return;
+    }
+    const row = makeElement('div', `task-row${task.done ? ' is-complete' : ''}`);
+    row.dataset.taskRow = task.id;
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
-    checkbox.checked = checkedTasks.includes(task.id);
+    checkbox.checked = task.done;
     checkbox.dataset.task = task.id;
+    checkbox.setAttribute('aria-label', `Mark done: ${task.label}`);
     const copy = makeElement('span', 'task-copy');
     copy.append(makeElement('strong', '', task.label));
-    if (!compact) copy.append(makeElement('small', '', 'Example study task'));
-    label.append(checkbox, copy);
-    container.append(label);
+    const actions = makeElement('span', 'task-actions');
+    const edit = makeElement('button', 'text-button', 'Edit');
+    edit.type = 'button';
+    edit.dataset.taskEdit = task.id;
+    edit.setAttribute('aria-label', `Edit task: ${task.label}`);
+    const remove = makeElement('button', 'text-button', 'Delete');
+    remove.type = 'button';
+    remove.dataset.taskDelete = task.id;
+    remove.setAttribute('aria-label', `Delete task: ${task.label}`);
+    actions.append(edit, remove);
+    row.append(checkbox, copy, actions);
+    container.append(row);
   });
 }
 
+function beginTaskEdit(id) {
+  const row = document.querySelector(`[data-task-row="${CSS.escape(id)}"]`);
+  const task = store.getTasks().find(item => item.id === id);
+  if (!row || !task) return;
+  const form = makeElement('form', 'task-edit');
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.value = task.label;
+  input.maxLength = 200;
+  input.setAttribute('aria-label', 'Task name');
+  const save = makeElement('button', 'button button-dark', 'Save');
+  save.type = 'submit';
+  const cancel = makeElement('button', 'button button-outline', 'Cancel');
+  cancel.type = 'button';
+  cancel.addEventListener('click', refreshTasks);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    store.updateTask(id, input.value);
+    refreshTasks();
+  });
+  form.append(input, save, cancel);
+  row.replaceChildren(form);
+  input.focus();
+  input.select();
+}
+
+function refreshTasks() {
+  renderTasks('overview-study-tasks', true);
+  renderTasks('study-page-tasks', false);
+  updateProgress();
+}
+
 function updateProgress() {
-  const checked = readStoredJson(storageKeys.tasks, []);
-  const count = starterTasks.filter(task => checked.includes(task.id)).length;
+  const tasks = store.getTasks();
+  const count = tasks.filter(task => task.done).length;
   ['study-progress-label', 'study-progress-label-page'].forEach(id => {
     const node = document.getElementById(id);
-    if (node) node.textContent = `${count} of ${starterTasks.length}`;
+    if (node) node.textContent = `${count} of ${tasks.length}`;
   });
   ['study-progress-bar', 'study-progress-bar-page'].forEach(id => {
     const node = document.getElementById(id);
-    if (node) node.style.width = `${count / starterTasks.length * 100}%`;
+    if (node) node.style.width = tasks.length ? `${count / tasks.length * 100}%` : '0%';
   });
 }
 
 function showPage(name) {
   document.querySelectorAll('.page').forEach(page => page.classList.toggle('active', page.id === `page-${name}`));
-  document.querySelectorAll('.nav-item[data-page]').forEach(item => item.classList.toggle('active', item.dataset.page === name));
+  document.querySelectorAll('.nav-item[data-page]').forEach(item => {
+    const active = item.dataset.page === name;
+    item.classList.toggle('active', active);
+    if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current');
+  });
   const selected = document.querySelector(`.nav-item[data-page="${name}"]`);
   document.getElementById('current-breadcrumb').textContent = selected ? selected.textContent.trim() : 'Daily brief';
   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -577,10 +812,15 @@ document.querySelectorAll('[data-briefing-topic]').forEach(button => button.addE
   loadBriefing(selectedBriefingTopic, document.getElementById('briefing-news'), '[data-briefing-topic]', button, 'briefing-label');
 }));
 document.querySelectorAll('[data-provider-select]').forEach(button => button.addEventListener('click', () => {
+  if (button.dataset.providerSelect !== selectedProvider) clearMailSelection();
   selectedProvider = button.dataset.providerSelect;
   localStorage.setItem('daybook-selected-provider', selectedProvider);
-  document.querySelectorAll('[data-provider-select]').forEach(tab => tab.classList.toggle('selected', tab === button));
+  document.querySelectorAll('[data-provider-select]').forEach(tab => {
+    tab.classList.toggle('selected', tab === button);
+    tab.setAttribute('aria-pressed', String(tab === button));
+  });
   renderMailboxState();
+  updateUnreadBadge();
   loadMailbox(selectedProvider, document.getElementById('all-emails'));
 }));
 
@@ -588,23 +828,178 @@ document.getElementById('refresh-brief').addEventListener('click', async () => {
   await Promise.all([
     loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector(`[data-overview-topic="${selectedOverviewTopic}"]`)),
     loadWeather(),
-    loadOverviewMail()
+    loadOverviewMail(true)
   ]);
 });
 document.getElementById('refresh-news').addEventListener('click', () => loadBriefing(selectedBriefingTopic, document.getElementById('briefing-news'), '[data-briefing-topic]', document.querySelector(`[data-briefing-topic="${selectedBriefingTopic}"]`), 'briefing-label'));
-document.getElementById('refresh-mail').addEventListener('click', () => loadMailbox(selectedProvider, document.getElementById('all-emails')));
+document.getElementById('refresh-mail').addEventListener('click', () => loadMailbox(selectedProvider, document.getElementById('all-emails'), true));
+document.getElementById('mark-selected-read').addEventListener('click', async () => {
+  if (!selectedMessages.size || mailboxLoading) return;
+  const provider = selectedProvider;
+  const status = document.getElementById('mark-read-status');
+  try {
+    localMailRead.markAll(provider, selectedMessages);
+  } catch (error) {
+    status.classList.add('save-error');
+    status.textContent = `Could not save local read status: ${error.message}`;
+    return;
+  }
+  const ids = unreadSnapshots.get(provider);
+  if (ids) {
+    const readIds = localMailRead.ids(provider);
+    unreadCounts.start(provider)(ids.filter(id => !readIds.has(id)).length);
+    updateUnreadBadge();
+  }
+  clearMailSelection();
+  status.classList.remove('save-error');
+  status.textContent = `Selected messages marked as read in Daybook only. ${providerName(provider)} is unchanged.`;
+  await Promise.all([loadMailbox(provider, document.getElementById('all-emails')), loadOverviewMail()]);
+});
+document.getElementById('mark-all-read').addEventListener('click', async () => {
+  const provider = selectedProvider;
+  const ids = unreadSnapshots.get(provider);
+  const status = document.getElementById('mark-read-status');
+  if (!ids) return;
+  try {
+    localMailRead.markAll(provider, ids);
+    unreadCounts.start(provider)(0);
+    updateUnreadBadge();
+    clearMailSelection();
+    status.classList.remove('save-error');
+    status.textContent = `Marked as read in Daybook only. ${providerName(provider)} is unchanged.`;
+    await Promise.all([loadMailbox(provider, document.getElementById('all-emails')), loadOverviewMail()]);
+  } catch (error) {
+    status.classList.add('save-error');
+    status.textContent = `Could not save local read status: ${error.message}`;
+  }
+});
 
 document.addEventListener('change', event => {
   if (event.target.matches('[data-task]')) {
-    const checked = readStoredJson(storageKeys.tasks, []);
-    const next = event.target.checked
-      ? [...new Set([...checked, event.target.dataset.task])]
-      : checked.filter(id => id !== event.target.dataset.task);
-    localStorage.setItem(storageKeys.tasks, JSON.stringify(next));
-    renderTasks('overview-study-tasks', true);
-    renderTasks('study-page-tasks', false);
-    updateProgress();
+    store.toggleTask(event.target.dataset.task, event.target.checked);
+    refreshTasks();
   }
+});
+
+document.addEventListener('click', event => {
+  const edit = event.target.closest('[data-task-edit]');
+  if (edit) beginTaskEdit(edit.dataset.taskEdit);
+  const remove = event.target.closest('[data-task-delete]');
+  if (remove) {
+    store.removeTask(remove.dataset.taskDelete);
+    refreshTasks();
+  }
+});
+
+document.getElementById('task-add-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const input = document.getElementById('task-add-input');
+  store.addTask(input.value);
+  input.value = '';
+  refreshTasks();
+  input.focus();
+});
+
+function setStatus(id, message, isError = false) {
+  const node = document.getElementById(id);
+  node.textContent = message;
+  node.classList.toggle('save-error', isError);
+}
+
+document.getElementById('location-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const query = document.getElementById('location-query').value.trim();
+  const results = document.getElementById('location-results');
+  results.replaceChildren();
+  if (query.length < 2) {
+    setStatus('location-status', 'Enter at least two characters.', true);
+    return;
+  }
+  setStatus('location-status', 'Searching…');
+  try {
+    const { results: places } = await requestJson(`/api/geocode?q=${encodeURIComponent(query)}`);
+    if (!places.length) {
+      setStatus('location-status', 'No places matched that search.', true);
+      return;
+    }
+    setStatus('location-status', 'Choose a place:');
+    places.forEach(place => {
+      const button = makeElement('button', 'location-option', [place.name, place.region, place.country].filter(Boolean).join(', '));
+      button.type = 'button';
+      button.addEventListener('click', () => {
+        store.setLocation({ name: place.name, region: place.country || place.region, latitude: place.latitude, longitude: place.longitude });
+        results.replaceChildren();
+        updateLocationLabels();
+        setStatus('location-status', `Weather location set to ${place.name}.`);
+        loadWeather();
+      });
+      results.append(button);
+    });
+  } catch (error) {
+    setStatus('location-status', friendlyError(error, 'Place search').message, true);
+  }
+});
+
+document.getElementById('location-reset').addEventListener('click', () => {
+  store.setLocation({ name: 'Amman', region: 'Jordan', latitude: 31.9539, longitude: 35.9106 });
+  updateLocationLabels();
+  setStatus('location-status', 'Weather location reset to Amman, Jordan.');
+  loadWeather();
+});
+
+function renderJobs(jobs) {
+  const container = document.getElementById('job-results');
+  container.replaceChildren();
+  if (!jobs.length) {
+    container.append(makeElement('p', 'empty-note', 'No remote roles matched those keywords. Try broader terms.'));
+    return;
+  }
+  jobs.forEach(job => {
+    const item = makeElement('article', 'news-item');
+    const heading = makeElement('h3');
+    const href = safeUrl(job.url);
+    if (href) {
+      const link = makeElement('a', '', job.title || 'Untitled role');
+      link.href = href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      heading.append(link);
+    } else {
+      heading.textContent = job.title || 'Untitled role';
+    }
+    item.append(heading);
+    const meta = [job.company, job.location, formatDate(job.published)].filter(Boolean).join(' · ');
+    if (meta) item.append(makeElement('p', 'news-meta', meta));
+    container.append(item);
+  });
+  container.append(makeElement('p', 'tiny-note', 'Remote roles from Remotive. Only your keywords are sent, via this local app.'));
+}
+
+async function searchJobs() {
+  const input = document.getElementById('job-keywords');
+  const keywords = input.value.trim();
+  const container = document.getElementById('job-results');
+  if (keywords.length < 2) {
+    setStatus('job-status', 'Enter at least two characters of keywords.', true);
+    return;
+  }
+  localStorage.setItem(storageKeys.jobKeywords, keywords);
+  const isCurrent = startRequest(container);
+  setStatus('job-status', '');
+  setLoading(container, 'Searching remote roles…');
+  try {
+    const result = await requestJson(`/api/jobs?q=${encodeURIComponent(keywords)}`);
+    if (!isCurrent()) return;
+    renderJobs(result.jobs || []);
+  } catch (error) {
+    if (!isCurrent()) return;
+    setError(container, 'Role search', error, searchJobs);
+  }
+}
+
+document.getElementById('job-form').addEventListener('submit', event => {
+  event.preventDefault();
+  searchJobs();
 });
 
 document.getElementById('career-form').addEventListener('submit', event => {
@@ -620,25 +1015,79 @@ document.getElementById('career-form').addEventListener('submit', event => {
 });
 document.getElementById('save-study-notes').addEventListener('click', () => saveText(storageKeys.notes, document.getElementById('study-notes').value, 'notes-save-status', 'Notes saved on this device'));
 
-document.getElementById('clear-local-data').addEventListener('click', () => {
-  if (!window.confirm('Clear saved career notes, study notes, and study progress from this browser? Mailbox tokens are kept.')) return;
-  Object.values(storageKeys).forEach(key => localStorage.removeItem(key));
-  document.getElementById('experience').value = '';
-  document.getElementById('career-goals').value = '';
-  document.getElementById('study-notes').value = '';
-  renderTasks('overview-study-tasks', true);
-  renderTasks('study-page-tasks', false);
-  updateProgress();
+function loadStoredFields() {
+  document.getElementById('experience').value = store.getText(storageKeys.experience);
+  document.getElementById('career-goals').value = store.getText(storageKeys.goals);
+  document.getElementById('study-notes').value = store.getText(storageKeys.notes);
+  document.getElementById('job-keywords').value = store.getText(storageKeys.jobKeywords);
+}
+
+document.getElementById('export-data').addEventListener('click', () => {
+  const blob = new Blob([JSON.stringify(store.exportData(), null, 2)], { type: 'application/json' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `daybook-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  setStatus('data-status', 'Backup downloaded. It contains your notes, so keep it private.');
 });
 
+document.getElementById('import-data').addEventListener('change', async event => {
+  const [file] = event.target.files;
+  event.target.value = '';
+  if (!file) return;
+  try {
+    if (file.size > 1_000_000) throw new Error('This file is too large to be a Daybook backup.');
+    store.importData(JSON.parse(await file.text()));
+    loadStoredFields();
+    refreshTasks();
+    updateLocationLabels();
+    loadWeather();
+    setStatus('data-status', 'Backup imported. Notes, tasks, weather location and job keywords were replaced.');
+  } catch (error) {
+    setStatus('data-status', `Could not import: ${error instanceof SyntaxError ? 'the file is not valid JSON.' : error.message}`, true);
+  }
+});
+
+document.getElementById('clear-local-data').addEventListener('click', () => {
+  if (!window.confirm('Clear saved career notes, study notes, study tasks, weather location and job keywords from this browser? Mailbox tokens are kept.')) return;
+  store.clearAll();
+  loadStoredFields();
+  document.getElementById('job-results').replaceChildren();
+  refreshTasks();
+  updateLocationLabels();
+  loadWeather();
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshLiveData();
+});
+window.setInterval(() => { if (document.visibilityState === 'visible') refreshLiveData(); }, NEWS_REFRESH_MS);
+
+// News and weather refresh quietly in the background; mail stays once-per-session by design.
+let lastLiveRefresh = Date.now();
+function refreshLiveData() {
+  if (Date.now() - lastLiveRefresh < NEWS_REFRESH_MS - 1000) return;
+  lastLiveRefresh = Date.now();
+  loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector(`[data-overview-topic="${selectedOverviewTopic}"]`), undefined, true);
+  if (document.getElementById('page-briefing').classList.contains('active')) {
+    loadBriefing(selectedBriefingTopic, document.getElementById('briefing-news'), '[data-briefing-topic]', document.querySelector(`[data-briefing-topic="${selectedBriefingTopic}"]`), 'briefing-label', true);
+  }
+  loadWeather(true);
+}
+
 document.getElementById('today-date').textContent = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).format(new Date()).toUpperCase();
-document.getElementById('experience').value = localStorage.getItem(storageKeys.experience) || '';
-document.getElementById('career-goals').value = localStorage.getItem(storageKeys.goals) || '';
-document.getElementById('study-notes').value = localStorage.getItem(storageKeys.notes) || '';
-document.querySelectorAll('[data-provider-select]').forEach(tab => tab.classList.toggle('selected', tab.dataset.providerSelect === selectedProvider));
-renderTasks('overview-study-tasks', true);
-renderTasks('study-page-tasks', false);
-updateProgress();
+loadStoredFields();
+document.querySelectorAll('[data-provider-select]').forEach(tab => {
+  const selected = tab.dataset.providerSelect === selectedProvider;
+  tab.classList.toggle('selected', selected);
+  tab.setAttribute('aria-pressed', String(selected));
+});
+document.querySelector('.nav-item[data-page="overview"]').setAttribute('aria-current', 'page');
+updateLocationLabels();
+refreshTasks();
 if (new URLSearchParams(window.location.search).get('connected') === '1') {
   window.history.replaceState({}, '', '/');
   showPage('settings');
@@ -646,9 +1095,11 @@ if (new URLSearchParams(window.location.search).get('connected') === '1') {
 
 async function initialize() {
   await loadStatus();
-  await loadWeather();
-  await loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector('[data-overview-topic="world"]'));
-  await loadOverviewMail();
+  await Promise.all([
+    loadWeather(),
+    loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector('[data-overview-topic="world"]')),
+    loadOverviewMail()
+  ]);
 }
 
 initialize();
