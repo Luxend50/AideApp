@@ -7,6 +7,8 @@ import { createMailCache } from '../js/mail-cache.js';
 import { createUnreadCounts } from '../js/unread-counts.js';
 import { createLocalMailRead } from '../js/local-mail-read.js';
 import { createStore, normalizeTasks, STARTER_TASKS, DEFAULT_LOCATION, STORAGE_KEYS } from '../js/store.js';
+import { arrangeNewsForDisplay, mergeBriefing, articlesForTopic, NEWS_FEEDS, createBriefingSnapshotLoader, selectBriefing } from '../js/news.js';
+import { jordanToday, monthDays, upcomingEventsForMonth } from '../js/events.js';
 
 const memoryStorage = () => {
   const map = new Map();
@@ -17,6 +19,105 @@ const memoryStorage = () => {
   };
 };
 const reply = (status, body) => async () => ({ ok: status < 400, status, json: async () => body });
+
+test('Jordan event calendar uses local dates and handles leap years', () => {
+  assert.equal(jordanToday(new Date('2026-12-31T22:30:00Z')), '2027-01-01');
+  const february = monthDays(2028, 1);
+  assert.equal(february.leading, 2);
+  assert.equal(february.days.length, 29);
+  assert.equal(february.days.at(-1), '2028-02-29');
+});
+
+test('month results include ongoing ranges but exclude expired and other months', () => {
+  const events = [
+    { title: 'Future', startDate: '2027-01-04', endDate: '2027-01-04' },
+    { title: 'Ongoing', startDate: '2026-12-28', endDate: '2027-01-06' },
+    { title: 'Past', startDate: '2027-01-01', endDate: '2027-01-02' },
+    { title: 'Later', startDate: '2027-02-01', endDate: '2027-02-01' }
+  ];
+  assert.deepEqual(upcomingEventsForMonth(events, 2027, 0, '2027-01-03').map(event => event.title), ['Future', 'Ongoing']);
+});
+
+test('only successfully loaded images can occupy featured news positions', () => {
+  const entries = [false, true, false, true, true, true].map(imageLoaded => ({ imageLoaded }));
+  assert.deepEqual(arrangeNewsForDisplay(entries), {
+    featured: [entries[1], entries[3], entries[4]],
+    remaining: [entries[0], entries[2], entries[5]]
+  });
+  entries[3].imageLoaded = false;
+  assert.deepEqual(arrangeNewsForDisplay(entries).featured, [entries[1], entries[4], entries[5]]);
+  entries[4].imageLoaded = false;
+  entries[5].imageLoaded = false;
+  assert.deepEqual(arrangeNewsForDisplay(entries), {
+    featured: [entries[1]],
+    remaining: [entries[0], entries[2], entries[3], entries[4], entries[5]]
+  });
+  entries[1].imageLoaded = false;
+  assert.deepEqual(arrangeNewsForDisplay(entries), { featured: [], remaining: entries });
+});
+
+test('personal brief balances topics, deduplicates and fills gaps', () => {
+  const a = { url: 'https://example.test/a' };
+  const b = { url: 'https://example.test/b' };
+  const c = { url: 'https://example.test/c' };
+  const d = { url: 'https://example.test/d' };
+  assert.deepEqual(mergeBriefing([[a, c], [a, d], [], [b]], 3), [a, d, b]);
+  assert.deepEqual(mergeBriefing([[], [a, b]], 9), [a, b]);
+});
+
+test('brief favors less represented sources without losing topic balance', () => {
+  const article = (url, source) => ({ url, source });
+  const groups = [
+    [article('a', 'France 24'), article('b', 'Al Jazeera')],
+    [article('c', 'France 24'), article('d', 'NPR')],
+    [article('e', 'France 24'), article('f', 'RT')]
+  ];
+  assert.deepEqual(mergeBriefing(groups, 3).map(item => item.source), ['France 24', 'NPR', 'RT']);
+  assert.deepEqual(mergeBriefing([groups[0]], 2).map(item => item.source), ['France 24', 'Al Jazeera']);
+});
+
+test('topic filters include relevant headlines and reject unrelated ones', () => {
+  const feed = NEWS_FEEDS.find(item => item.id === 'aljazeera');
+  const articles = [{ title: 'Iran talks', summary: '' }, { title: 'A sporting event', summary: '' }];
+  assert.deepEqual(articlesForTopic(feed, articles, 'iran'), [articles[0]]);
+  assert.deepEqual(articlesForTopic(feed, articles, 'world'), articles);
+  assert.deepEqual(articlesForTopic(feed, articles, 'explore'), []);
+});
+
+test('topic tabs exclude For you headlines before filling the result limit', () => {
+  const selected = { title: 'Iran headline', url: 'https://example.test/story?utm_source=feed' };
+  const other = Array.from({ length: 16 }, (_, i) => ({ title: `Other ${i}`, url: `https://example.test/${i}` }));
+  const sameUrl = { title: 'Different title', url: 'https://example.test/story#section' };
+  const sameTitle = { title: '  IRAN   headline ', url: 'https://another.test/story' };
+  const feed = { id: 'test', label: 'Test', topics: { iran: null } };
+  const snapshot = { feeds: [feed], results: [{ status: 'fulfilled', value: { articles: [selected, sameUrl, sameTitle, ...other] } }], forYou: [selected] };
+  const result = selectBriefing(snapshot, 'iran');
+  assert.deepEqual(result.articles, other.slice(0, 15));
+  assert.deepEqual(selectBriefing(snapshot, 'for-you').articles, [selected]);
+});
+
+test('both views share a snapshot and failed refresh preserves the selection', async () => {
+  const feeds = [{ id: 'one', label: 'One', topics: { world: null } }];
+  let calls = 0;
+  let fail = false;
+  const loader = createBriefingSnapshotLoader(async () => {
+    calls++;
+    if (fail) throw new Error('offline');
+    return { articles: [{ title: `Story ${calls}`, url: `https://example.test/${calls}` }] };
+  }, feeds);
+  const first = loader.get();
+  assert.equal(loader.get(), first);
+  const snapshot = await first;
+  assert.deepEqual(selectBriefing(snapshot, 'world').articles, []);
+  assert.equal(calls, 1);
+  fail = true;
+  await assert.rejects(loader.refresh(), /offline/);
+  assert.equal(await loader.get(), snapshot);
+  fail = false;
+  const updated = await loader.refresh();
+  assert.notEqual(updated, snapshot);
+  assert.equal(selectBriefing(updated, 'for-you').articles[0].title, 'Story 3');
+});
 
 test('requestJson returns data and maps failures to ApiError with status', async () => {
   assert.deepEqual(await requestJson('/x', { fetchImpl: reply(200, { a: 1 }) }), { a: 1 });
@@ -31,6 +132,16 @@ test('requestJson sends JSON bodies', async () => {
   assert.equal(seen.method, 'POST');
   assert.equal(seen.body, '{"a":1}');
   assert.equal(seen.headers['Content-Type'], 'application/json');
+});
+
+test('requestJson passes cancellation to fetch', async () => {
+  const controller = new AbortController();
+  let signal;
+  await requestJson('/x', { signal: controller.signal, fetchImpl: async (path, options) => {
+    signal = options.signal;
+    return { ok: true, status: 200, json: async () => ({}) };
+  } });
+  assert.equal(signal, controller.signal);
 });
 
 test('friendlyError gives a next step per status', () => {
@@ -67,19 +178,21 @@ test('mail cache fetches once, honours force and limit, and drops failures', asy
     return [provider, limit];
   }, () => 42);
   assert.deepEqual(await cache.get('google'), ['google', 10]);
+  assert.deepEqual(await cache.get('google2'), ['google2', 10]);
   await cache.get('google');
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
   assert.equal(cache.fetchedAt('google'), 42);
   await cache.get('google', { limit: 30 });
-  assert.equal(calls, 2);
-  await cache.get('google', { force: true });
   assert.equal(calls, 3);
+  await cache.get('google', { force: true });
+  assert.equal(calls, 4);
   fail = true;
   await assert.rejects(cache.get('microsoft'));
   await Promise.resolve();
   assert.equal(cache.has('microsoft'), false);
   cache.clear('google');
   assert.equal(cache.has('google'), false);
+  assert.equal(cache.has('google2'), true);
 });
 
 test('unread badge sums connected inboxes and ignores obsolete requests', () => {
@@ -107,12 +220,14 @@ test('local read marks persist per mailbox and do not mark new messages', () => 
   const marks = createLocalMailRead(storage);
   marks.markAll('google', ['1', '2']);
   marks.markAll('microsoft', ['1']);
+  marks.markAll('google2', ['other']);
   marks.markAll('google', ['2', '3']);
   assert.deepEqual([...createLocalMailRead(storage).ids('google')], ['1', '2', '3']);
   assert.equal(marks.ids('google').has('new'), false);
   marks.clear('google');
   assert.equal(marks.ids('google').size, 0);
   assert.deepEqual([...marks.ids('microsoft')], ['1']);
+  assert.deepEqual([...marks.ids('google2')], ['other']);
   assert.throws(() => createLocalMailRead({getItem: () => null, setItem: () => { throw Error('full'); }}).markAll('google', ['x']), /full/);
 });
 

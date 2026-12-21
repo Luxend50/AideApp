@@ -7,9 +7,10 @@ export class ApiError extends Error {
 }
 
 // Status 0 means the local service could not be reached at all.
-export async function requestJson(path, { method = 'GET', body, fetchImpl = globalThis.fetch } = {}) {
+export async function requestJson(path, { method = 'GET', body, signal, fetchImpl = globalThis.fetch } = {}) {
   const headers = { Accept: 'application/json' };
   const options = { method, headers, cache: 'no-store' };
+  if (signal) options.signal = signal;
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
     options.body = JSON.stringify(body);

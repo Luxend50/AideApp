@@ -17,6 +17,8 @@ $script:MicrosoftRedirect = "$($script:BaseUrl)/"
 $script:TokenPath = Join-Path $env:LOCALAPPDATA 'PersonalAide\tokens.bin'
 $script:ClientIdPath = Join-Path $env:LOCALAPPDATA 'PersonalAide\client-ids.json'
 $script:GoogleClientSecretPath = Join-Path $env:LOCALAPPDATA 'PersonalAide\google-client-secret.bin'
+$script:HasDataPath = Join-Path $env:LOCALAPPDATA 'PersonalAide\hasdata.bin'
+$script:PerigonPath = Join-Path $env:LOCALAPPDATA 'PersonalAide\perigon.bin'
 # State below is shared with request-handling runspaces, so every mutable value is a synchronized table.
 $script:ClientIds = [hashtable]::Synchronized(@{
   google = [string]$env:GOOGLE_CLIENT_ID
@@ -96,6 +98,281 @@ function Write-FileAtomic {
   }
 }
 
+function Invoke-WithHasDataLock {
+  param([scriptblock]$Action)
+  $mutex = New-Object Threading.Mutex($false, 'Local\PersonalAideHasData')
+  $locked = $false
+  try {
+    try { $locked = $mutex.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { throw 'Instagram settings are busy. Try again shortly.' }
+    & $Action
+  } finally {
+    if ($locked) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+  }
+}
+
+function Read-HasDataState {
+  if (-not (Test-Path -LiteralPath $script:HasDataPath)) {
+    return [pscustomobject]@{ key = ''; accounts = @(); attempts = @(); leads = @(); failures = @(); failureDetails = @(); searchMode = 'popular' }
+  }
+  $encrypted = [IO.File]::ReadAllBytes($script:HasDataPath)
+  $plain = [Security.Cryptography.ProtectedData]::Unprotect($encrypted, [Text.Encoding]::UTF8.GetBytes('PersonalAide.HasData.v1'), [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  $state = [Text.Encoding]::UTF8.GetString($plain) | ConvertFrom-Json -ErrorAction Stop
+  if ($null -eq $state -or $null -eq $state.accounts -or $null -eq $state.attempts -or $null -eq $state.leads -or $null -eq $state.failures) { throw 'Saved Instagram settings are invalid.' }
+  if ($state.searchMode -ne 'popular') {
+    $state.accounts = @(); $state.leads = @(); $state.failures = @()
+    $state | Add-Member -NotePropertyName searchMode -NotePropertyValue 'popular' -Force
+  }
+  if ($null -eq $state.failureDetails) { $state | Add-Member -NotePropertyName failureDetails -NotePropertyValue @() -Force }
+  return $state
+}
+
+function Write-HasDataState {
+  param($State)
+  $directory = Split-Path -Parent $script:HasDataPath
+  if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force | Out-Null }
+  $json = ConvertTo-Json -InputObject $State -Depth 8 -Compress
+  $plain = [Text.Encoding]::UTF8.GetBytes($json)
+  $encrypted = [Security.Cryptography.ProtectedData]::Protect($plain, [Text.Encoding]::UTF8.GetBytes('PersonalAide.HasData.v1'), [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  Write-FileAtomic $script:HasDataPath $encrypted
+}
+
+function Get-HasDataKeywords {
+  return @('amman events', 'jordan events', [regex]::Unescape('#\u0641\u0639\u0627\u0644\u064a\u0627\u062a_\u0639\u0645\u0627\u0646'))
+}
+
+function ConvertFrom-HasDataReels {
+  param($Response, [string]$Keyword)
+  if ($null -eq $Response -or $Response.error -or $null -eq $Response.reels -or $Response.reels -isnot [array]) { throw 'HasData returned an unrecognized response.' }
+  foreach ($post in $Response.reels) {
+    $caption = [string]$post.caption
+    $url = [string]$post.url
+    if ($url -notmatch '^https://(www\.)?instagram\.com/(p|reel)/[a-zA-Z0-9_-]+/?$') { continue }
+    if ($caption -notmatch '(?i)\b(event|concert|orchestra|workshop|exhibition|festival|market|theatre|theater|show|performance|tickets|register|registration|class|fair)\b|\u0641\u0639\u0627\u0644\u064a\u0629|\u0641\u0639\u0627\u0644\u064a\u0627\u062a|\u062d\u0641\u0644|\u0648\u0631\u0634\u0629|\u0645\u0639\u0631\u0636|\u0645\u0647\u0631\u062c\u0627\u0646') { continue }
+    if ($caption -match '(?i)\b(party|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve)\b') { continue }
+    $kind = 'Possible event'
+    if ($caption -match '(?i)\b(concert|orchestra)\b') { $kind = 'Possible concert' }
+    elseif ($caption -match '(?i)\b(workshop|class)\b') { $kind = 'Possible workshop' }
+    elseif ($caption -match '(?i)\b(exhibition|fair|market|festival)\b') { $kind = 'Possible exhibition or market' }
+    $possibleDate = ''
+    $dates = [regex]::Matches($caption, '(?i)\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*,?\s*\d{4}|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}\s*,?\s*\d{4})\b')
+    if ($dates.Count -eq 1) {
+      $date = [datetime]::MinValue
+      [string[]]$formats = @('yyyy-MM-dd', 'd MMM yyyy', 'd MMMM yyyy', 'MMM d yyyy', 'MMMM d yyyy')
+      if ([datetime]::TryParseExact(($dates[0].Value -replace ',', '' -replace '\s+', ' '), $formats, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$date)) { $possibleDate = $date.ToString('yyyy-MM-dd') }
+    }
+    $account = [string]$post.ownerUsername
+    if ($account -notmatch '^[a-zA-Z0-9_][a-zA-Z0-9_.]{0,29}$' -or $account.EndsWith('.') -or $account.Contains('..')) { $account = '' }
+    [pscustomobject]@{ keyword = $Keyword; account = $account; url = $url; kind = $kind; possibleDate = $possibleDate }
+  }
+}
+
+function Get-HasDataSettings {
+  Invoke-WithHasDataLock {
+    $state = Read-HasDataState
+    [pscustomobject]@{ configured = -not [string]::IsNullOrWhiteSpace([string]$state.key); keywords = @(Get-HasDataKeywords) }
+  }
+}
+
+function Get-HasDataFailureReason {
+  param([int]$StatusCode, [bool]$DuringParsing)
+  if ($DuringParsing) { return 'HasData returned an error or an unexpected response.' }
+  if ($StatusCode -in @(401, 403)) { return "HasData rejected the key or access (HTTP $StatusCode)." }
+  if ($StatusCode -eq 402) { return 'HasData reported a billing or credit problem (HTTP 402).' }
+  if ($StatusCode -eq 429) { return 'HasData reported a request or credit limit (HTTP 429).' }
+  if ($StatusCode -ge 500 -and $StatusCode -le 599) { return "HasData reported a server error (HTTP $StatusCode)." }
+  if ($StatusCode -gt 0) { return "HasData request failed (HTTP $StatusCode)." }
+  return 'The request failed before a recognizable HTTP response; check the connection.'
+}
+
+function Set-HasDataSettings {
+  param($Context)
+  if ($Context.Request.ContentLength64 -gt 8192 -or $Context.Request.ContentType -notlike 'application/json*') { throw 'Send Instagram settings as JSON.' }
+  $reader = New-Object IO.StreamReader($Context.Request.InputStream, $Context.Request.ContentEncoding)
+  try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+  if ($body.Length -gt 8192) { throw 'Instagram settings are too large.' }
+  try { $settings = $body | ConvertFrom-Json -ErrorAction Stop } catch { throw 'Instagram settings were not valid JSON.' }
+  $key = ([string]$settings.key).Trim()
+  if ($key.Length -gt 512 -or ($key -and $key -notmatch '^[\x21-\x7e]+$')) { throw 'The HasData API key is invalid.' }
+  Invoke-WithHasDataLock {
+    $state = Read-HasDataState
+    if ($settings.disconnect -eq $true) {
+      $state.key = ''; $state.accounts = @(); $state.leads = @(); $state.failures = @(); $state.failureDetails = @()
+    } else {
+      if ($key) { $state.key = $key }
+      if (-not $state.key) { throw 'Enter a HasData API key.' }
+    }
+    Write-HasDataState $state
+  }
+}
+
+function Get-HasDataLeads {
+  Invoke-WithHasDataLock {
+    $state = Read-HasDataState
+    if (-not $state.key) {
+      return [pscustomobject]@{ configured = $false; leads = @(); warnings = @() }
+    }
+    $now = [datetime]::UtcNow
+    $cutoff = $now.AddHours(-24)
+    $state.attempts = @($state.attempts | Where-Object {
+      $parsed = [datetime]::MinValue
+      [datetime]::TryParse([string]$_.at, [ref]$parsed) -and $parsed.ToUniversalTime() -gt $cutoff
+    })
+    $warnings = @()
+    foreach ($keyword in @(Get-HasDataKeywords)) {
+      if (@($state.attempts | Where-Object { $_.keyword -eq $keyword }).Count -gt 0) { continue }
+      if ($state.attempts.Count -ge 3) { $warnings += "Daily request limit reached before searching '$keyword'."; continue }
+      $state.attempts = @($state.attempts) + @([pscustomobject]@{ keyword = $keyword; at = $now.ToString('o') })
+      Write-HasDataState $state
+      $duringParsing = $false
+      try {
+        $uri = 'https://api.hasdata.com/scrape/instagram/popular?keyword=' + (Encode-QueryValue $keyword)
+        $response = Invoke-RestMethod -Method Get -Uri $uri -Headers @{ 'x-api-key' = [string]$state.key } -TimeoutSec 12 -MaximumRedirection 0
+        $duringParsing = $true
+        $leads = @(ConvertFrom-HasDataReels $response $keyword)
+        $state.leads = @($state.leads | Where-Object { $_.keyword -ne $keyword }) + $leads
+        $state.failures = @($state.failures | Where-Object { $_ -ne $keyword })
+        $state.failureDetails = @($state.failureDetails | Where-Object { $_.keyword -ne $keyword })
+      } catch {
+        if ($state.failures -notcontains $keyword) { $state.failures = @($state.failures) + @($keyword) }
+        $statusCode = 0
+        if ($_.Exception.Response -and $_.Exception.Response.StatusCode) { $statusCode = [int]$_.Exception.Response.StatusCode }
+        $reason = Get-HasDataFailureReason $statusCode $duringParsing
+        $state.failureDetails = @($state.failureDetails | Where-Object { $_.keyword -ne $keyword }) + @([pscustomobject]@{ keyword = $keyword; reason = $reason })
+      }
+      Write-HasDataState $state
+    }
+    foreach ($keyword in @($state.failures)) {
+      $detail = @($state.failureDetails | Where-Object { $_.keyword -eq $keyword } | Select-Object -First 1)
+      $reason = if ($detail.Count) { [string]$detail[0].reason } else { 'The earlier error details were not recorded.' }
+      $warnings += "Could not search '$keyword'. $reason Saved results may be stale; the next attempt is after 24 hours."
+    }
+    $seen = @{}
+    $uniqueLeads = @($state.leads | Where-Object { if ($seen.ContainsKey($_.url)) { $false } else { $seen[$_.url] = $true; $true } })
+    [pscustomobject]@{ configured = $true; leads = $uniqueLeads; warnings = @($warnings) }
+  }
+}
+
+function Invoke-WithPerigonLock {
+  param([scriptblock]$Action)
+  $mutex = New-Object Threading.Mutex($false, 'Local\PersonalAidePerigon')
+  $locked = $false
+  try {
+    try { $locked = $mutex.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { throw 'Perigon settings are busy. Try again shortly.' }
+    & $Action
+  } finally {
+    if ($locked) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+  }
+}
+
+function Read-PerigonState {
+  if (-not (Test-Path -LiteralPath $script:PerigonPath)) {
+    return [pscustomobject]@{ key = ''; attempts = @(); leads = @(); failed = $false; scope = 'jordan-v1'; needsRescan = $false }
+  }
+  $encrypted = [IO.File]::ReadAllBytes($script:PerigonPath)
+  $plain = [Security.Cryptography.ProtectedData]::Unprotect($encrypted, [Text.Encoding]::UTF8.GetBytes('PersonalAide.Perigon.v1'), [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  $state = [Text.Encoding]::UTF8.GetString($plain) | ConvertFrom-Json -ErrorAction Stop
+  if ($null -eq $state -or $null -eq $state.attempts -or $null -eq $state.leads -or $null -eq $state.failed) { throw 'Saved Perigon settings are invalid.' }
+  if ($state.scope -ne 'jordan-v1') {
+    $hadLeads = @($state.leads).Count -gt 0
+    $state.leads = @()
+    $state | Add-Member -NotePropertyName scope -NotePropertyValue 'jordan-v1' -Force
+    $state | Add-Member -NotePropertyName needsRescan -NotePropertyValue $hadLeads -Force
+  }
+  if ($null -eq $state.needsRescan) { throw 'Saved Perigon settings are invalid.' }
+  return $state
+}
+
+function Write-PerigonState {
+  param($State)
+  $directory = Split-Path -Parent $script:PerigonPath
+  if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory -Force | Out-Null }
+  $json = ConvertTo-Json -InputObject $State -Depth 8 -Compress
+  $encrypted = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($json), [Text.Encoding]::UTF8.GetBytes('PersonalAide.Perigon.v1'), [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  Write-FileAtomic $script:PerigonPath $encrypted
+}
+
+function Get-PerigonKeywords {
+  return @('amman events', 'amman concert', 'amman workshop', 'amman market', 'jordan events',
+    [regex]::Unescape('\u0641\u0639\u0627\u0644\u064a\u0627\u062a \u0639\u0645\u0627\u0646'),
+    [regex]::Unescape('\u0641\u0639\u0627\u0644\u064a\u0627\u062a \u0627\u0644\u0623\u0631\u062f\u0646'))
+}
+
+function ConvertFrom-PerigonPosts {
+  param($Response)
+  if ($null -eq $Response -or $Response.error -or ($null -ne $Response.status -and $Response.status -ne 200) -or $null -eq $Response.results -or $Response.results -isnot [array]) { throw 'Perigon returned an unrecognized response.' }
+  $posts = @($Response.results | ForEach-Object {
+    $text = @([string]$_.caption, [string]$_.transcript) + @($_.onScreenText | Where-Object { $_ -is [string] })
+    [pscustomobject]@{ caption = ($text -join ' '); url = [string]$_.url; ownerUsername = [string]$_.profileHandle }
+  })
+  return @(ConvertFrom-HasDataReels ([pscustomobject]@{ reels = $posts }) 'Perigon')
+}
+
+function Get-PerigonSettings {
+  Invoke-WithPerigonLock {
+    $state = Read-PerigonState
+    [pscustomobject]@{ configured = -not [string]::IsNullOrWhiteSpace([string]$state.key) }
+  }
+}
+
+function Set-PerigonSettings {
+  param($Context)
+  if ($Context.Request.ContentLength64 -gt 8192 -or $Context.Request.ContentType -notlike 'application/json*') { throw 'Send Perigon settings as JSON.' }
+  $reader = New-Object IO.StreamReader($Context.Request.InputStream, $Context.Request.ContentEncoding)
+  try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+  if ($body.Length -gt 8192) { throw 'Perigon settings are too large.' }
+  try { $settings = $body | ConvertFrom-Json -ErrorAction Stop } catch { throw 'Perigon settings were not valid JSON.' }
+  $key = ([string]$settings.key).Trim()
+  if ($key.Length -gt 512 -or ($key -and $key -notmatch '^[\x21-\x7e]+$')) { throw 'The Perigon API key is invalid.' }
+  Invoke-WithPerigonLock {
+    $state = Read-PerigonState
+    if ($settings.disconnect -eq $true) {
+      $state.key = ''; $state.leads = @(); $state.failed = $false; $state.needsRescan = $false
+    } else {
+      if ($key) { $state.key = $key }
+      if (-not $state.key) { throw 'Enter a Perigon API key.' }
+    }
+    Write-PerigonState $state
+  }
+}
+
+function Get-PerigonLeads {
+  Invoke-WithPerigonLock {
+    $state = Read-PerigonState
+    if (-not $state.key) { return [pscustomobject]@{ configured = $false; leads = @(); warnings = @() } }
+    $now = [datetime]::UtcNow
+    $state.attempts = @($state.attempts | Where-Object {
+      $parsed = [datetime]::MinValue
+      [datetime]::TryParse([string]$_, [ref]$parsed) -and $parsed.ToUniversalTime() -gt $now.AddHours(-24)
+    })
+    Write-PerigonState $state
+    if ($state.attempts.Count -eq 0) {
+      $state.attempts = @($now.ToString('o'))
+      Write-PerigonState $state
+      try {
+        $query = @(Get-PerigonKeywords | ForEach-Object { 'keywords=' + (Encode-QueryValue $_) }) -join '&'
+        $uri = 'https://api.perigon.io/v1/social/instagram/posts?' + $query + '&country=JO&limit=100'
+        $response = Invoke-RestMethod -Method Get -Uri $uri -Headers @{ 'x-api-key' = [string]$state.key } -TimeoutSec 12 -MaximumRedirection 0
+        $state.leads = @(ConvertFrom-PerigonPosts $response)
+        $state.failed = $false
+        $state.needsRescan = $false
+      } catch {
+        $state.failed = $true
+      }
+      Write-PerigonState $state
+    }
+    $warnings = @()
+    if ($state.failed) { $warnings += 'Could not search Perigon; check your key, credits and connection. Saved results may be stale; the next attempt is after 24 hours.' }
+    if ($state.needsRescan) { $warnings += 'Previous results were cleared because they were not restricted to Jordan. The updated search runs when the 24-hour limit permits.' }
+    $seen = @{}
+    $uniqueLeads = @($state.leads | Where-Object { if ($seen.ContainsKey($_.url)) { $false } else { $seen[$_.url] = $true; $true } })
+    [pscustomobject]@{ configured = $true; leads = $uniqueLeads; warnings = @($warnings) }
+  }
+}
+
 function Get-HttpStatusForError {
   param([string]$Message)
   if ($Message -eq 'not_connected' -or $Message -eq 'reauthorization_required') { return 401 }
@@ -104,22 +381,70 @@ function Get-HttpStatusForError {
   return 502
 }
 
+function ConvertTo-FeedImageUrl {
+  param([string]$Value)
+  $uri = $null
+  $value = [Net.WebUtility]::HtmlDecode($Value)
+  if (-not [Uri]::TryCreate($value, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'https' -or -not $uri.IsDefaultPort -or $uri.UserInfo) { return '' }
+  $hostName = $uri.DnsSafeHost.TrimEnd('.')
+  $ip = $null
+  if ([Net.IPAddress]::TryParse($hostName, [ref]$ip) -or $hostName -notmatch '\.' -or $hostName -match '\.(localhost|local|internal|test|invalid)$') { return '' }
+  return $uri.AbsoluteUri
+}
+
+function Get-RssImage {
+  param([System.Xml.XmlElement]$Item)
+  $mediaNamespace = 'http://search.yahoo.com/mrss/'
+  $nodes = @($Item.SelectNodes(".//*[namespace-uri()='$mediaNamespace' and (local-name()='thumbnail' or local-name()='content')] | ./enclosure"))
+  foreach ($node in $nodes) {
+    $candidate = [string]$node.GetAttribute('url')
+    if ($node.LocalName -ne 'thumbnail') {
+      $type = [string]$node.GetAttribute('type')
+      $medium = [string]$node.GetAttribute('medium')
+      if ($type -notlike 'image/*' -and $medium -ne 'image' -and (($type -or $medium) -or $candidate -notmatch '(?i)\.(jpe?g|png|gif|webp|avif)(\?|$)')) { continue }
+    }
+    $url = ConvertTo-FeedImageUrl $candidate
+    if (-not $url) { continue }
+    $credit = $node.SelectSingleNode(".//*[namespace-uri()='$mediaNamespace' and (local-name()='credit' or local-name()='copyright')]")
+    if (-not $credit -and $node.ParentNode -ne $Item) {
+      $credit = $node.ParentNode.SelectSingleNode("./*[namespace-uri()='$mediaNamespace' and (local-name()='credit' or local-name()='copyright')]")
+    }
+    if (-not $credit) {
+      $sourceNode = $Item.SelectSingleNode('source')
+      if ($sourceNode -and (ConvertTo-FeedImageUrl ([string]$sourceNode.GetAttribute('url'))) -eq $url) { $credit = $sourceNode }
+    }
+    return [pscustomobject]@{ url = $url; credit = if ($credit) { [string]$credit.InnerText } else { '' } }
+  }
+  $description = $Item.SelectSingleNode('description')
+  if ($description) {
+    $pattern = '<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|''([^'']+)'')'
+    foreach ($match in [regex]::Matches([string]$description.InnerText, $pattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+      $candidate = if ($match.Groups[1].Success) { $match.Groups[1].Value } else { $match.Groups[2].Value }
+      $url = ConvertTo-FeedImageUrl $candidate
+      if ($url) { return [pscustomobject]@{ url = $url; credit = '' } }
+    }
+  }
+  return [pscustomobject]@{ url = ''; credit = '' }
+}
+
 function ConvertFrom-RssFeed {
   param([string]$Content, [string]$Topic, [string]$Source, [int]$Max = 10)
   [xml]$feed = $Content
+  if (-not $feed.SelectSingleNode('/rss/channel')) { throw 'The news source returned an invalid RSS feed.' }
   $articles = @()
-  foreach ($item in @($feed.SelectNodes('/rss/channel/item') | Select-Object -First $Max)) {
+  foreach ($item in @($feed.SelectNodes('/rss/channel/item'))) {
     $titleNode = $item.SelectSingleNode('title')
     $linkNode = $item.SelectSingleNode('link')
     $dateNode = $item.SelectSingleNode('pubDate')
     $descriptionNode = $item.SelectSingleNode('description')
     if (-not $titleNode -or -not $linkNode) { continue }
     $summary = ''
-    if ($descriptionNode) {
+    if ($descriptionNode -and $Source -ne 'NPR') {
       $summary = [Net.WebUtility]::HtmlDecode([string]$descriptionNode.InnerText)
       $summary = [regex]::Replace($summary, '<[^>]*>', ' ')
       $summary = [regex]::Replace($summary, '\s+', ' ').Trim()
     }
+    $image = Get-RssImage $item
     $articles += [pscustomobject]@{
       title = [string]$titleNode.InnerText
       url = [string]$linkNode.InnerText
@@ -127,7 +452,10 @@ function ConvertFrom-RssFeed {
       published = if ($dateNode) { [string]$dateNode.InnerText } else { '' }
       summary = $summary
       topic = $Topic
+      image = $image.url
+      imageCredit = $image.credit
     }
+    if ($articles.Count -ge $Max) { break }
   }
   return $articles
 }
@@ -140,6 +468,231 @@ function Get-CachedValue {
   if ($script:ApiCache.Count -gt 300) { $script:ApiCache.Clear() }
   $script:ApiCache[$Key] = @{ Value = $value; Expires = [DateTime]::UtcNow.AddMinutes($TtlMinutes) }
   return $value
+}
+
+function Get-EventAttribute {
+  param([string]$Html, [string]$Name)
+  $match = [regex]::Match($Html, '(?:^|\s)' + [regex]::Escape($Name) + '="([^"]*)"')
+  if ($match.Success) { return [Net.WebUtility]::HtmlDecode($match.Groups[1].Value) }
+  return ''
+}
+
+function ConvertTo-EventDate {
+  param([string]$Value)
+  if ($Value -notmatch '^\d{4}-\d{2}-\d{2}') { return '' }
+  $date = [datetime]::MinValue
+  if (-not [datetime]::TryParseExact($Value.Substring(0, 10), 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$date)) { return '' }
+  return $date.ToString('yyyy-MM-dd')
+}
+
+function ConvertFrom-EtathkaraEvents {
+  param([string]$Content)
+  try { $feed = $Content | ConvertFrom-Json -ErrorAction Stop } catch { throw 'eTathkara returned invalid event data.' }
+  if ($feed.status -ne $true -or $null -eq $feed.data -or $feed.data -isnot [array]) { throw 'eTathkara returned an unrecognized events response.' }
+  foreach ($item in $feed.data) {
+    $title = [string]$item.eventNameEn
+    $key = [string]$item.eventKey
+    if ($item.eventCountry.scEnDesc -ne 'Jordan' -or -not $title -or $key -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_-]*$') { continue }
+    if ("$title $($item.eventType.scEnDesc)" -match '(?i)\b(party|nightlife|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve|countdown)\b') { continue }
+    $start = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact([string]$item.eventDate, 'yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$start)) { continue }
+    $end = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact([string]$item.eventEndDate, 'yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$end) -or $end -lt $start) { $end = $start }
+    $endDate = $end.ToString('yyyy-MM-dd')
+    if (($end - $start).TotalHours -le 12) { $endDate = $start.ToString('yyyy-MM-dd') }
+    [pscustomobject]@{
+      title = $title; startDate = $start.ToString('yyyy-MM-dd'); endDate = $endDate
+      time = $start.ToString('HH:mm'); venue = [string]$item.eventAddressEn
+      city = [string]$item.eventCity.scEnDesc; url = "https://etathkara.com/$key"; source = 'eTathkara'
+    }
+  }
+}
+
+function Get-PlatinumlistEventUrls {
+  param([string]$Content)
+  if ($Content -match '(?i)queue-it|queueittoken|you are now in line' -or $Content -notmatch '(?i)Platinumlist') { throw 'Platinumlist returned an access gate or an unrecognized page.' }
+  $links = [regex]::Matches($Content, 'https://jordan\.platinumlist\.net/event-tickets/\d+/[a-zA-Z0-9-]+')
+  if ($links.Count -eq 0) { throw 'Platinumlist event listings could not be read.' }
+  $links | ForEach-Object { $_.Value } | Select-Object -Unique
+}
+
+function ConvertFrom-PlatinumlistEventDetail {
+  param([string]$Content, [string]$ExpectedUrl)
+  if ($ExpectedUrl -notmatch '^https://jordan\.platinumlist\.net/event-tickets/\d+/[a-zA-Z0-9-]+$' -or $Content -match '(?i)queue-it|queueittoken|you are now in line') { throw 'Platinumlist returned an access gate or invalid event link.' }
+  $heading = [regex]::Match($Content, '(?is)<h1\b[^>]*class="[^"]*\bevent-item__name-title\b[^"]*"[^>]*>(.*?)</h1>')
+  $description = [regex]::Match($Content, '(?is)<meta\b[^>]*name="description"[^>]*>')
+  $date = [regex]::Match($Content, '"datetime"\s*:\s*"(\d{4}-\d{2}-\d{2}) [0-2]\d:[0-5]\d"')
+  $category = [regex]::Match($Content, '"event_category"\s*:\s*"([^"]*)"').Groups[1].Value
+  if (-not $heading.Success -or -not $description.Success -or -not $date.Success) { throw 'Platinumlist event details could not be read.' }
+  $title = [Net.WebUtility]::HtmlDecode(($heading.Groups[1].Value -replace '<[^>]+>', '')).Trim()
+  $start = ConvertTo-EventDate $date.Groups[1].Value
+  if (-not $title -or -not $start) { throw 'Platinumlist returned invalid event details.' }
+  if ("$title $category" -match '(?i)\b(party|nightlife|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve|countdown)\b') { return }
+  $descriptionText = Get-EventAttribute $description.Value 'content'
+  $expectedDate = [datetime]::ParseExact($start, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture).ToString('d MMMM yyyy', [Globalization.CultureInfo]::InvariantCulture)
+  if ($descriptionText -notmatch [regex]::Escape($expectedDate)) { throw 'Platinumlist did not expose a verifiable event date.' }
+  [pscustomobject]@{
+    title = $title; startDate = $start; endDate = $start; time = ''
+    venue = ''; city = ''; url = $ExpectedUrl; source = 'Platinumlist'
+  }
+}
+
+function ConvertFrom-WherepicksEvents {
+  param([string]$Content)
+  if ($Content -notmatch '"@type"\s*:\s*"ItemList"') { throw 'Wherepicks returned an unrecognized events page.' }
+  $cards = [regex]::Matches($Content, '(?is)<article\b[^>]*class="card"[^>]*>.*?</article>')
+  if ($cards.Count -eq 0 -and $Content -notmatch '"numberOfItems"\s*:\s*0\b') { throw 'Wherepicks event listings could not be read.' }
+  foreach ($card in $cards) {
+    $html = $card.Value
+    $opening = [regex]::Match($html, '(?is)^<article\b[^>]*>').Value
+    $button = [regex]::Match($html, '(?is)<button\b[^>]*class="save"[^>]*>').Value
+    $startTag = [regex]::Match($html, '(?is)<span\b[^>]*\bdata-start="[^"]*"[^>]*>').Value
+    $category = Get-EventAttribute $opening 'data-k'
+    $title = Get-EventAttribute $button 'data-t'
+    $path = Get-EventAttribute $button 'data-u'
+    $start = ConvertTo-EventDate (Get-EventAttribute $startTag 'data-start')
+    $end = ConvertTo-EventDate (Get-EventAttribute $startTag 'data-end')
+    if (-not $title -or -not $start -or $path -notmatch '^/en/e/[a-zA-Z0-9-]+/[a-zA-Z0-9-]+$') { continue }
+    if ($category -match '(?i)(^|\s)(nightlife|party)(\s|$)' -or $title -match '(?i)\b(party|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve)\b') { continue }
+    if (-not $end -or $end -lt $start) { $end = $start }
+    $meta = [regex]::Match($html, '(?is)<div class="meta">(.*?)</div>').Groups[1].Value
+    $time = [regex]::Match($meta, '(?<!\d)(?:[01]\d|2[0-3]):[0-5]\d(?!\d)').Value
+    $city = Get-EventAttribute $button 'data-c'
+    if ($city) { $city = (Get-Culture).TextInfo.ToTitleCase($city.Replace('-', ' ')) }
+    [pscustomobject]@{
+      title = $title; startDate = $start; endDate = $end; time = $time
+      venue = Get-EventAttribute $button 'data-v'; city = $city
+      url = "https://wherepicks.com$path"; source = 'Wherepicks'
+    }
+  }
+}
+
+function ConvertFrom-PlanJordanEvents {
+  param([string]$Content)
+  $scripts = [regex]::Matches($Content, '(?is)<script\b[^>]*type="application/ld\+json"[^>]*>(.*?)</script>')
+  if ($scripts.Count -eq 0) { throw 'Plan Jordan returned an unrecognized events page.' }
+  foreach ($script in $scripts) {
+    try { $item = $script.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop } catch { throw 'Plan Jordan returned invalid event data.' }
+    if ($item.'@type' -ne 'Event') { continue }
+    $start = ConvertTo-EventDate ([string]$item.startDate)
+    $end = ConvertTo-EventDate ([string]$item.endDate)
+    $url = [string]$item.url
+    if (-not $item.name -or -not $start -or $url -notmatch '^https://calendar\.jo/Events/View/\d+$') { continue }
+    if ("$($item.name) $($item.description)" -match '(?i)\b(party|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve|countdown)\b') { continue }
+    if (-not $end -or $end -lt $start) { $end = $start }
+    [pscustomobject]@{
+      title = [string]$item.name; startDate = $start; endDate = $end; time = ''
+      venue = ''; city = [string]$item.location.address.addressLocality
+      url = $url; source = 'Jordan Calendar via Plan Jordan'
+    }
+  }
+}
+
+function Get-MissingConcertUrls {
+  param([string]$Content, [object[]]$Events)
+  $known = @{}
+  foreach ($event in $Events) { $known[$event.url] = $true }
+  $scripts = [regex]::Matches($Content, '(?is)<script\b[^>]*type="application/ld\+json"[^>]*>(.*?)</script>')
+  foreach ($script in $scripts) {
+    $item = $script.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop
+    if ($item.'@type' -ne 'ItemList') { continue }
+    foreach ($entry in $item.itemListElement) {
+      $url = [string]$entry.url
+      if ($url -notmatch '^https://wherepicks\.com/en/e/[a-zA-Z0-9-]+/[a-zA-Z0-9-]+$' -or $known.ContainsKey($url)) { continue }
+      if ($entry.name -match '(?i)\b(party|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve)\b') { continue }
+      $known[$url] = $true
+      $url
+    }
+  }
+}
+
+function ConvertFrom-WherepicksEventDetail {
+  param([string]$Content, [string]$ExpectedUrl)
+  $scripts = [regex]::Matches($Content, '(?is)<script\b[^>]*type="application/ld\+json"[^>]*>(.*?)</script>')
+  if ($scripts.Count -eq 0) { throw 'Wherepicks event details could not be read.' }
+  foreach ($script in $scripts) {
+    $item = $script.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop
+    if ($item.'@type' -ne 'Event') { continue }
+    $start = ConvertTo-EventDate ([string]$item.startDate)
+    $end = ConvertTo-EventDate ([string]$item.endDate)
+    if (-not $item.name -or -not $start -or $item.url -ne $ExpectedUrl) { throw 'Wherepicks returned invalid event details.' }
+    if ($item.eventStatus -match 'EventCancelled|EventPostponed' -or "$($item.name) $($item.description)" -match '(?i)\b(party|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve)\b') { return }
+    if (-not $end -or $end -lt $start) { $end = $start }
+    $time = ''
+    if ($item.startDate -match '^\d{4}-\d{2}-\d{2}T([0-2]\d:[0-5]\d):\d\d\+03:00$') { $time = $Matches[1] }
+    [pscustomobject]@{
+      title = [string]$item.name; startDate = $start; endDate = $end; time = $time
+      venue = [string]$item.location.name; city = [string]$item.location.address.addressLocality
+      url = $ExpectedUrl; source = 'Wherepicks'
+    }
+    return
+  }
+  throw 'Wherepicks event details were missing.'
+}
+
+function Get-JordanEvents {
+  param([bool]$Force = $false)
+  if ($Force) { $script:ApiCache.Remove('jordan-events') }
+  return Get-CachedValue 'jordan-events' 10 {
+    $sources = @(
+      @{ label = 'eTathkara'; url = 'https://etathkara.com/api/events/listAllEvents'; parser = 'ConvertFrom-EtathkaraEvents' },
+      @{ label = 'Platinumlist'; url = 'https://jordan.platinumlist.net/'; parser = 'Get-PlatinumlistEventUrls' },
+      @{ label = 'Wherepicks Amman'; url = 'https://wherepicks.com/en/jordan/amman'; parser = 'ConvertFrom-WherepicksEvents' },
+      @{ label = 'Wherepicks Jordan'; url = 'https://wherepicks.com/en/jordan'; parser = 'ConvertFrom-WherepicksEvents' },
+      @{ label = 'Wherepicks concerts'; url = 'https://wherepicks.com/en/jordan/amman/concerts'; parser = 'ConvertFrom-WherepicksEvents' },
+      @{ label = 'Plan Jordan'; url = 'https://planjordan.com/en/events/'; parser = 'ConvertFrom-PlanJordanEvents' }
+    )
+    $events = @()
+    $unavailable = @()
+    $successes = 0
+    foreach ($source in $sources) {
+      try {
+        $response = Invoke-WebRequest -Method Get -Uri $source.url -UseBasicParsing -TimeoutSec 12 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
+        if ($source.label -eq 'Platinumlist') {
+          $urls = @(& $source.parser ([string]$response.Content) | Select-Object -First 8)
+          foreach ($url in $urls) {
+            try {
+              $detail = Invoke-WebRequest -Method Get -Uri $url -UseBasicParsing -TimeoutSec 8 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
+              $events += @(ConvertFrom-PlatinumlistEventDetail ([string]$detail.Content) $url)
+            } catch {
+              Write-Warning "Could not load a Platinumlist event: $($_.Exception.Message)"
+              if ($unavailable -notcontains 'some Platinumlist event details') { $unavailable += 'some Platinumlist event details' }
+            }
+          }
+        } else {
+          $events += @(& $source.parser ([string]$response.Content))
+        }
+        $successes++
+        if ($source.label -eq 'Wherepicks concerts') {
+          $missing = @(Get-MissingConcertUrls ([string]$response.Content) $events | Select-Object -First 8)
+          foreach ($url in $missing) {
+            try {
+              $detail = Invoke-WebRequest -Method Get -Uri $url -UseBasicParsing -TimeoutSec 8 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
+              $events += @(ConvertFrom-WherepicksEventDetail ([string]$detail.Content) $url)
+            } catch {
+              Write-Warning "Could not load a Wherepicks concert: $($_.Exception.Message)"
+              if ($unavailable -notcontains 'some Wherepicks concert details') { $unavailable += 'some Wherepicks concert details' }
+            }
+          }
+        }
+      } catch {
+        Write-Warning "Could not load $($source.label) events: $($_.Exception.Message)"
+        $unavailable += $source.label
+      }
+    }
+    if ($successes -eq 0) { throw 'Event sources are unavailable. Try again shortly.' }
+    $seenUrls = @{}
+    $seenTitles = @{}
+    $unique = @()
+    foreach ($event in $events) {
+      $key = ($event.title -replace '[^\p{L}\p{N}]', '').ToLowerInvariant() + '|' + $event.startDate
+      if ($seenUrls.ContainsKey($event.url) -or $seenTitles.ContainsKey($key)) { continue }
+      $seenUrls[$event.url] = $true
+      $seenTitles[$key] = $true
+      $unique += $event
+    }
+    [pscustomobject]@{ events = @($unique); unavailable = @($unavailable) }
+  }
 }
 
 function Remove-ExpiredAuthTransactions {
@@ -291,7 +844,7 @@ function Set-ClientIds {
 
 function Get-ProviderConfig {
   param([string]$Provider)
-  if ($Provider -eq 'google') {
+  if ($Provider -in @('google', 'google2')) {
     if ([string]::IsNullOrWhiteSpace($script:ClientIds.google)) {
       throw 'Google sign-in is not configured. Enter the Google client ID and secret in Connections & settings.'
     }
@@ -348,9 +901,9 @@ function Start-ProviderAuthorization {
     'code_challenge=' + (Encode-QueryValue $challenge)
     'code_challenge_method=S256'
   )
-  if ($Provider -eq 'google') {
+  if ($Provider -in @('google', 'google2')) {
     $parameters += 'access_type=offline'
-    $parameters += 'prompt=consent'
+    $parameters += 'prompt=' + (Encode-QueryValue 'consent select_account')
   }
   $Context.Response.Redirect($config.AuthUrl + '?' + ($parameters -join '&'))
 }
@@ -422,9 +975,19 @@ function Complete-ProviderAuthorization {
     grant_type = 'authorization_code'
     redirect_uri = $config.RedirectUri
   }
-  if ($provider -eq 'google') { $form.client_secret = $config.ClientSecret }
+  if ($provider -in @('google', 'google2')) { $form.client_secret = $config.ClientSecret }
   $token = Invoke-ProviderTokenRequest $provider $config.TokenUrl $form
   if (-not $token.access_token) { throw 'The provider did not return an access token.' }
+  $email = ''
+  if ($provider -in @('google', 'google2')) {
+    $profile = Invoke-GmailApiRequest 'https://gmail.googleapis.com/gmail/v1/users/me/profile' @{ Authorization = "Bearer $($token.access_token)" }
+    $email = [string]$profile.emailAddress
+    if (-not $email -or $email -notmatch '^[^@\s]+@[^@\s]+$') { throw 'Google did not return a valid mailbox address.' }
+    $other = if ($provider -eq 'google') { 'google2' } else { 'google' }
+    if ($script:TokenStore.ContainsKey($other) -and $script:TokenStore[$other].email -and $script:TokenStore[$other].email -ieq $email) {
+      throw 'That Gmail account is already connected in the other mailbox slot. Choose a different account.'
+    }
+  }
   $expiresIn = 3600
   if ($token.expires_in) { $expiresIn = [int]$token.expires_in }
   $script:TokenStore[$provider] = [pscustomobject]@{
@@ -432,6 +995,7 @@ function Complete-ProviderAuthorization {
     refresh_token = [string]$token.refresh_token
     expires_at = [DateTimeOffset]::UtcNow.AddSeconds($expiresIn).ToUnixTimeSeconds()
     scope = [string]$token.scope
+    email = $email
   }
   Save-TokenStore
   return $provider
@@ -462,7 +1026,7 @@ function Get-AccessTokenCore {
     refresh_token = [string]$current.refresh_token
     grant_type = 'refresh_token'
   }
-  if ($Provider -eq 'google') { $form.client_secret = $config.ClientSecret }
+  if ($Provider -in @('google', 'google2')) { $form.client_secret = $config.ClientSecret }
   if ($Provider -eq 'microsoft') { $form.scope = $config.Scope }
   try {
     $refreshed = Invoke-RestMethod -Method Post -Uri $config.TokenUrl -ContentType 'application/x-www-form-urlencoded' -Body $form -TimeoutSec 30
@@ -478,6 +1042,7 @@ function Get-AccessTokenCore {
     refresh_token = $nextRefresh
     expires_at = [DateTimeOffset]::UtcNow.AddSeconds($seconds).ToUnixTimeSeconds()
     scope = [string]$current.scope
+    email = [string]$current.email
   }
   Save-TokenStore
   return [string]$refreshed.access_token
@@ -558,7 +1123,7 @@ function Get-MailMessages {
   if ($Limit -gt 30) { $Limit = 30 }
   $accessToken = Get-AccessToken $Provider
   $headers = @{ Authorization = "Bearer $accessToken" }
-  if ($Provider -eq 'google') {
+  if ($Provider -in @('google', 'google2')) {
     $list = Invoke-GmailApiRequest "https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=$Limit&labelIds=INBOX" $headers
     $messages = @()
     $ids = @($list.messages | ForEach-Object { [string]$_.id })
@@ -574,13 +1139,14 @@ function Get-MailMessages {
       }
       $messages += [pscustomobject]@{
         id = [string]$detail.id
-        provider = 'Gmail'
+        provider = if ($Provider -eq 'google2') { 'Gmail 2' } else { 'Gmail' }
+        mailbox = $Provider
         from = $from
         subject = $subject
         preview = [string]$detail.snippet
         received = $date
         isRead = -not ($detail.labelIds -contains 'UNREAD')
-        url = 'https://mail.google.com/mail/u/0/#inbox/' + [string]$detail.id
+        url = if ($script:TokenStore[$Provider].email) { 'https://mail.google.com/mail/?authuser=' + (Encode-QueryValue ([string]$script:TokenStore[$Provider].email)) + '#inbox/' + [string]$detail.id } else { 'https://mail.google.com/mail/u/0/#inbox/' + [string]$detail.id }
       }
     }
     return $messages
@@ -612,7 +1178,7 @@ function Get-UnreadCount {
   param([string]$Provider)
   $accessToken = Get-AccessToken $Provider
   $headers = @{ Authorization = "Bearer $accessToken" }
-  if ($Provider -eq 'google') {
+  if ($Provider -in @('google', 'google2')) {
     $result = Invoke-GmailApiRequest 'https://gmail.googleapis.com/gmail/v1/users/me/labels/INBOX' $headers
     $value = $result.messagesUnread
   } else {
@@ -631,7 +1197,7 @@ function Get-UnreadMessageIds {
   $headers = @{ Authorization = "Bearer $(Get-AccessToken $Provider)" }
   $ids = New-Object 'System.Collections.Generic.List[string]'
   $seenPages = New-Object 'System.Collections.Generic.HashSet[string]'
-  if ($Provider -eq 'google') {
+  if ($Provider -in @('google', 'google2')) {
     $token = ''
     do {
       $uri = 'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=500&labelIds=INBOX&labelIds=UNREAD'
@@ -668,8 +1234,12 @@ function Get-UnreadMessageIds {
 function Get-Briefing {
   param([string]$Topic)
   $feeds = @{
-    world = @{ Url = 'https://feeds.bbci.co.uk/news/world/rss.xml'; Source = 'BBC News' }
-    'middle-east' = @{ Url = 'https://feeds.bbci.co.uk/news/world/middle_east/rss.xml'; Source = 'BBC News' }
+    world = @{ Url = 'https://www.france24.com/en/rss'; Source = 'France 24'; Pattern = '' }
+    explore = @{ Url = 'https://www.france24.com/en/business/rss'; Source = 'France 24'; Pattern = '' }
+    iran = @{ Url = 'https://www.france24.com/en/middle-east/rss'; Source = 'France 24'; Pattern = '\b(iran\w*|tehran)\b' }
+    'middle-east' = @{ Url = 'https://www.france24.com/en/middle-east/rss'; Source = 'France 24'; Pattern = '' }
+    'us-politics' = @{ Url = 'https://www.france24.com/en/americas/rss'; Source = 'France 24'; Pattern = '\b(trump|biden|white house|congress|senate|senator|republican|democrat|u\.s\.|united states|us president|american president)\b' }
+    ukraine = @{ Url = 'https://www.france24.com/en/europe/rss'; Source = 'France 24'; Pattern = '\b(ukrain\w*|russia\w*|kremlin|putin|kyiv|moscow)\b' }
     jordan = @{ Url = 'https://www.jordannews.jo/rss'; Source = 'Jordan News' }
   }
   if (-not $feeds.ContainsKey($Topic)) { throw 'Choose a supported briefing topic.' }
@@ -679,11 +1249,43 @@ function Get-Briefing {
   }
   $feedConfig = $feeds[$Topic]
   $response = Invoke-WebRequest -Method Get -Uri $feedConfig.Url -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
-  $articles = @(ConvertFrom-RssFeed -Content $response.Content -Topic $Topic -Source $feedConfig.Source)
+  $articles = @(ConvertFrom-RssFeed -Content $response.Content -Topic $Topic -Source $feedConfig.Source -Max 100)
+  if ($feedConfig.Pattern) {
+    $articles = @($articles | Where-Object { "$($_.title) $($_.summary)" -match $feedConfig.Pattern })
+  }
+  $articles = @($articles | Select-Object -First 10)
   $script:BriefingCache[$Topic] = @{
     Articles = $articles
     Expires = [DateTime]::UtcNow.AddMinutes(10)
   }
+  return $articles
+}
+
+function Get-NewsFeed {
+  param([string]$Feed)
+  $feeds = @{
+    'france-world' = @{ Url = 'https://www.france24.com/en/rss'; Source = 'France 24' }
+    'france-middle-east' = @{ Url = 'https://www.france24.com/en/middle-east/rss'; Source = 'France 24' }
+    'france-americas' = @{ Url = 'https://www.france24.com/en/americas/rss'; Source = 'France 24' }
+    'france-europe' = @{ Url = 'https://www.france24.com/en/europe/rss'; Source = 'France 24' }
+    'france-business' = @{ Url = 'https://www.france24.com/en/business/rss'; Source = 'France 24' }
+    'aljazeera' = @{ Url = 'https://www.aljazeera.com/xml/rss/all.xml'; Source = 'Al Jazeera' }
+    'wsj-world' = @{ Url = 'https://feeds.content.dowjones.io/public/rss/RSSWorldNews'; Source = 'The Wall Street Journal' }
+    'wsj-politics' = @{ Url = 'https://feeds.content.dowjones.io/public/rss/socialpoliticsfeed'; Source = 'The Wall Street Journal' }
+    'wsj-technology' = @{ Url = 'https://feeds.content.dowjones.io/public/rss/RSSWSJD'; Source = 'The Wall Street Journal' }
+    'npr-world' = @{ Url = 'https://feeds.npr.org/1004/rss.xml'; Source = 'NPR' }
+    'npr-politics' = @{ Url = 'https://feeds.npr.org/1014/rss.xml'; Source = 'NPR' }
+    'rt' = @{ Url = 'https://www.rt.com/rss/'; Source = 'RT' }
+    'jordan-news' = @{ Url = 'https://www.jordannews.jo/rss'; Source = 'Jordan News' }
+  }
+  if (-not $feeds.ContainsKey($Feed)) { throw 'Choose a supported news feed.' }
+  $key = "feed:$Feed"
+  $cached = $script:BriefingCache[$key]
+  if ($cached -and $cached.Expires -gt [DateTime]::UtcNow) { return $cached.Articles }
+  $config = $feeds[$Feed]
+  $response = Invoke-WebRequest -Method Get -Uri $config.Url -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
+  $articles = @(ConvertFrom-RssFeed -Content $response.Content -Topic '' -Source $config.Source -Max 100)
+  $script:BriefingCache[$key] = @{ Articles = $articles; Expires = [DateTime]::UtcNow.AddMinutes(10) }
   return $articles
 }
 
@@ -799,7 +1401,7 @@ function Get-StaticFile {
   $Context.Response.Headers['Cache-Control'] = 'no-store'
   $Context.Response.Headers['X-Content-Type-Options'] = 'nosniff'
   $Context.Response.Headers['Referrer-Policy'] = 'no-referrer'
-  $Context.Response.Headers['Content-Security-Policy'] = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'self'; frame-ancestors 'none'"
+  $Context.Response.Headers['Content-Security-Policy'] = "default-src 'self'; connect-src 'self'; img-src 'self' data: https:; style-src 'self'; script-src 'self'; base-uri 'self'; frame-ancestors 'none'"
   $Context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
 }
 
@@ -816,6 +1418,25 @@ function Invoke-Request {
   $path = $request.Url.AbsolutePath
   if ($isGoogleCallbackRequest -and -not ($path -eq '/' -and ($request.QueryString['code'] -or $request.QueryString['error']))) {
     Write-TextResponse $Context 404 'text/plain; charset=utf-8' 'Not found'
+    return
+  }
+  if ($path -in @('/api/hasdata/settings', '/api/hasdata/scan')) {
+    Write-JsonResponse $Context 410 @{ error = 'HasData is disabled.' }
+    return
+  }
+  if ($request.HttpMethod -eq 'POST' -and $path -in @('/api/perigon/settings', '/api/perigon/scan')) {
+    if ($request.Headers['Origin'] -ne $script:BaseUrl -or $request.ContentType -notlike 'application/json*') {
+      Write-JsonResponse $Context 403 @{ error = 'Instagram requests must come from this local app.' }
+      return
+    }
+    try {
+      if ($path -eq '/api/perigon/settings') {
+        Set-PerigonSettings $Context
+        Write-JsonResponse $Context 200 @{ ok = $true }
+      } else {
+        Write-JsonResponse $Context 200 (Get-PerigonLeads)
+      }
+    } catch { Write-JsonResponse $Context 400 @{ error = $_.Exception.Message } }
     return
   }
   if ($request.HttpMethod -eq 'POST' -and $path -eq '/api/config') {
@@ -850,7 +1471,7 @@ function Invoke-Request {
       return
     }
     $provider = [string]$request.QueryString['provider']
-    if ($provider -notin @('google', 'microsoft')) {
+    if ($provider -notin @('google', 'google2', 'microsoft')) {
       Write-JsonResponse $Context 400 @{ error = 'Choose Gmail or Outlook to disconnect.' }
       return
     }
@@ -886,6 +1507,10 @@ function Invoke-Request {
     try { Start-ProviderAuthorization $Context 'google' } catch { Send-RouteError $Context $_.Exception.Message }
     return
   }
+  if ($path -eq '/api/auth/google2') {
+    try { Start-ProviderAuthorization $Context 'google2' } catch { Send-RouteError $Context $_.Exception.Message }
+    return
+  }
   if ($path -eq '/api/auth/microsoft') {
     try { Start-ProviderAuthorization $Context 'microsoft' } catch { Send-RouteError $Context $_.Exception.Message }
     return
@@ -893,6 +1518,9 @@ function Invoke-Request {
   if ($path -eq '/api/status') {
     Write-JsonResponse $Context 200 @{
       googleConnected = $script:TokenStore.ContainsKey('google')
+      google2Connected = $script:TokenStore.ContainsKey('google2')
+      googleEmail = if ($script:TokenStore.ContainsKey('google')) { [string]$script:TokenStore['google'].email } else { '' }
+      google2Email = if ($script:TokenStore.ContainsKey('google2')) { [string]$script:TokenStore['google2'].email } else { '' }
       microsoftConnected = $script:TokenStore.ContainsKey('microsoft')
       googleConfigured = -not [string]::IsNullOrWhiteSpace($script:ClientIds.google)
       googleClientSecretConfigured = -not [string]::IsNullOrWhiteSpace($script:ClientIds.googleSecret)
@@ -903,9 +1531,13 @@ function Invoke-Request {
     }
     return
   }
+  if ($path -eq '/api/perigon/settings') {
+    try { Write-JsonResponse $Context 200 (Get-PerigonSettings) } catch { Send-RouteError $Context $_.Exception.Message }
+    return
+  }
   if ($path -eq '/api/messages') {
     $provider = $request.QueryString['provider']
-    if ($provider -notin @('google', 'microsoft')) {
+    if ($provider -notin @('google', 'google2', 'microsoft')) {
       Write-JsonResponse $Context 400 @{ error = 'Choose Gmail or Outlook.' }
       return
     }
@@ -929,10 +1561,23 @@ function Invoke-Request {
   if ($path -eq '/api/briefing') {
     $topic = $request.QueryString['topic']
     try {
+      $feed = [string]$request.QueryString['feed']
+      if ($feed) {
+        $articles = @(Get-NewsFeed $feed)
+        Write-JsonResponse $Context 200 @{ articles = $articles; feed = $feed }
+        return
+      }
       $articles = Get-Briefing $topic
-      $source = 'BBC News'
+      $source = 'France 24'
       if ($topic -eq 'jordan') { $source = 'Jordan News' }
       Write-JsonResponse $Context 200 @{ articles = @($articles); topic = $topic; source = $source }
+    } catch { Send-RouteError $Context $_.Exception.Message }
+    return
+  }
+  if ($path -eq '/api/events') {
+    try {
+      $result = Get-JordanEvents ($request.QueryString['refresh'] -eq '1')
+      Write-JsonResponse $Context 200 @{ events = @($result.events); unavailable = @($result.unavailable) }
     } catch { Send-RouteError $Context $_.Exception.Message }
     return
   }
@@ -993,7 +1638,7 @@ function Process-HttpContext {
 
 function Start-RequestPool {
   $state = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-  $names = 'Root', 'Port', 'BaseUrl', 'GoogleRedirect', 'GoogleCallbackPort', 'MicrosoftRedirect', 'TokenPath', 'ClientIdPath', 'GoogleClientSecretPath', 'ClientIds', 'TokenStore', 'AuthTransactions', 'BriefingCache', 'ApiCache', 'Locks', 'Http'
+  $names = 'Root', 'Port', 'BaseUrl', 'GoogleRedirect', 'GoogleCallbackPort', 'MicrosoftRedirect', 'TokenPath', 'ClientIdPath', 'GoogleClientSecretPath', 'HasDataPath', 'PerigonPath', 'ClientIds', 'TokenStore', 'AuthTransactions', 'BriefingCache', 'ApiCache', 'Locks', 'Http'
   foreach ($name in $names) {
     $value = (Get-Variable -Scope Script -Name $name).Value
     $state.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry($name, $value, '')))
@@ -1045,7 +1690,6 @@ try {
   $jobs = New-Object System.Collections.ArrayList
   if (-not $env:DAYBOOK_NO_BROWSER) { Start-Process $script:BaseUrl }
   $appRequest = $script:Listener.BeginGetContext($null, $null)
-  $googleCallback = $script:GoogleCallbackListener.BeginGetContext($null, $null) = $script:Listener.BeginGetContext($null, $null)
   $googleCallback = $script:GoogleCallbackListener.BeginGetContext($null, $null)
   while ($script:Listener.IsListening) {
     $waitHandles = [System.Threading.WaitHandle[]]@($appRequest.AsyncWaitHandle, $googleCallback.AsyncWaitHandle)
