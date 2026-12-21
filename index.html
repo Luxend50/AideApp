@@ -3,42 +3,127 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Jordan Laptop Advisor</title>
+  <meta name="theme-color" content="#f5f4ef" />
+  <title>Daybook — Daily Brief</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <main class="shell">
-    <header>
-      <p class="eyebrow">Amman · 5-year outlook · Budget ≤ 900 JOD</p>
-      <h1>Choose a laptop that can grow with you.</h1>
-      <p class="intro">Balanced recommendations for iMSM study and running a small business.</p>
-    </header>
-
-    <section class="controls" aria-label="Find a laptop">
-      <label for="priority">Your main priority</label>
-      <select id="priority">
-        <option value="balanced">Balanced</option>
-        <option value="student">iMSM study</option>
-        <option value="business">Business owner</option>
-        <option value="value">Lowest price</option>
-      </select>
-      <button id="compare" type="button">Find my best fit</button>
-    </section>
-
-    <section id="recommendation" class="recommendation" aria-live="polite"></section>
-
-    <section>
-      <div class="section-heading">
-        <h2>Compare options</h2>
-        <p>Prices and availability should be verified with the retailer.</p>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#overview" aria-label="Daybook home"><span class="brand-mark">d</span><span>daybook<span class="brand-period">.</span></span></a>
+      <p class="nav-label">YOUR DAY</p>
+      <nav class="main-nav" aria-label="Main navigation">
+        <button class="nav-item active" data-page="overview"><span class="nav-icon">⌂</span>Daily brief</button>
+        <button class="nav-item" data-page="inbox"><span class="nav-icon">✉</span>Inbox <span class="nav-count" id="inbox-count" hidden></span></button>
+        <button class="nav-item" data-page="briefing"><span class="nav-icon">◉</span>World & Jordan</button>
+        <button class="nav-item" data-page="career"><span class="nav-icon">↗</span>Career watch</button>
+        <button class="nav-item" data-page="study"><span class="nav-icon">▤</span>iMSM study</button>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="privacy-card"><span class="privacy-icon">⌑</span><strong>Private by design</strong><p>Mail stays on this device. Your notes are saved in this browser.</p></div>
+        <button class="nav-item settings-link" data-page="settings"><span class="nav-icon">⚙</span>Connections & settings</button>
+        <div class="user-chip"><span class="avatar">Y</span><span><strong>Your workspace</strong><small>Personal edition</small></span></div>
       </div>
-      <div id="laptops" class="cards"></div>
-    </section>
+    </aside>
 
-    <footer>
-      <p><strong>Data notice:</strong> examples gathered from publicly available Jordanian retailer listings, not a live City Center Amman catalog. Confirm exact model, warranty, stock, and final JOD price before buying.</p>
-    </footer>
-  </main>
+    <main class="main-area">
+      <header class="topbar">
+        <div class="breadcrumbs">Daybook <span>/</span> <strong id="current-breadcrumb">Daily brief</strong></div>
+        <div class="topbar-right"><span class="local-status" id="connection-status"><i></i>Checking local services</span><span class="avatar small">Y</span></div>
+      </header>
+
+      <div class="page-container">
+        <section class="page active" id="page-overview">
+          <div class="welcome-row">
+            <div><p class="eyebrow" id="today-date">YOUR DAILY BRIEF</p><h1>A clearer start to your day.</h1><p class="lead">The important signals from your inbox, your studies, and the world around you.</p></div>
+            <button class="button button-outline" id="refresh-brief">Refresh brief <span>↻</span></button>
+          </div>
+          <div class="daily-layout">
+            <section class="brief-column">
+              <article class="brief-section lead-brief">
+                <div class="section-heading"><div><p class="eyebrow">WORLD & REGIONAL WATCH</p><h2>What’s worth your attention</h2></div><button class="text-button" data-go="briefing">All coverage <span>→</span></button></div>
+                <div class="topic-tabs" role="group" aria-label="Choose briefing topic">
+                  <button class="topic-tab selected" data-overview-topic="world">World</button>
+                  <button class="topic-tab" data-overview-topic="middle-east">Middle East</button>
+                  <button class="topic-tab" data-overview-topic="jordan">Jordan</button>
+                </div>
+                <div id="overview-news" class="news-list" aria-live="polite"><p class="loading-note">Loading headlines from GDELT…</p></div>
+                <p class="source-note">World and Middle East feeds are from BBC News; the Jordan feed is from Jordan News. Headlines link to their publishers.</p>
+              </article>
+              <article class="brief-section inbox-brief">
+                <div class="section-heading"><div><p class="eyebrow">YOUR INBOX</p><h2>Recent messages</h2></div><button class="text-button" data-go="inbox">Open inbox <span>→</span></button></div>
+                <div id="overview-emails" class="mail-list"><p class="loading-note">Checking connected mailboxes…</p></div>
+              </article>
+            </section>
+            <aside class="day-column">
+              <article class="side-section weather-section">
+                <div class="section-heading"><div><p class="eyebrow">AMMAN, JORDAN</p><h2>Weather</h2></div><span class="weather-icon" aria-hidden="true">☀</span></div>
+                <div id="weather-content"><p class="loading-note">Loading local forecast…</p></div>
+                <p class="tiny-note">Forecast by Open-Meteo</p>
+              </article>
+              <article class="side-section study-section">
+                <div class="section-heading"><div><p class="eyebrow">iMSM STUDY</p><h2>Keep your momentum</h2></div><button class="text-button" data-go="study">Open <span>→</span></button></div>
+                <p class="muted-copy">Your study plan is saved on this device.</p>
+                <div id="overview-study-tasks" class="task-list compact"></div>
+                <div class="progress-label"><span>Weekly progress</span><strong id="study-progress-label">0 of 3</strong></div><div class="progress-track"><span id="study-progress-bar"></span></div>
+              </article>
+              <article class="career-nudge">
+                <span class="round-icon mint">↗</span><div><p class="eyebrow">CAREER WATCH</p><h2>Make room for what’s next</h2><p>Build a private career brief for future role searches.</p><button class="text-button" data-go="career">Set your direction <span>→</span></button></div>
+              </article>
+            </aside>
+          </div>
+          <p class="privacy-footnote">Email is read-only. Mail and news are fetched by the local app; your career profile and study notes are not uploaded.</p>
+        </section>
+
+        <section class="page" id="page-inbox">
+          <div class="page-heading"><div><p class="eyebrow">READ-ONLY MAIL</p><h1>Inbox</h1><p class="lead">Recent messages from the mailbox you choose. Message previews may contain personal information.</p></div><button class="button button-outline" id="refresh-mail">Refresh inbox <span>↻</span></button></div>
+          <div class="provider-tabs" role="group" aria-label="Select mailbox"><button class="provider-tab selected" data-provider-select="google">Gmail</button><button class="provider-tab" data-provider-select="microsoft">Outlook</button></div>
+          <div class="panel inbox-panel">
+            <div id="mailbox-state" class="connection-callout"></div>
+            <div id="all-emails" class="mail-list full-mail-list"><p class="loading-note">Choose a connected mailbox to load messages.</p></div>
+          </div>
+          <p class="privacy-footnote">Daybook requests read-only access and shows message metadata and short previews. It cannot send, delete, or change mail.</p>
+        </section>
+
+        <section class="page" id="page-briefing">
+          <div class="page-heading"><div><p class="eyebrow">SOURCE-FIRST COVERAGE</p><h1>World & Jordan</h1><p class="lead">Browse recent English-language headlines by topic, with links to the original publishers.</p></div><button class="button button-outline" id="refresh-news">Refresh headlines <span>↻</span></button></div>
+          <div class="topic-tabs briefing-tabs" role="group" aria-label="Filter briefing topics"><button class="topic-tab selected" data-briefing-topic="world">World</button><button class="topic-tab" data-briefing-topic="middle-east">Middle East</button><button class="topic-tab" data-briefing-topic="jordan">Jordan</button></div>
+          <div class="briefing-layout"><article class="brief-section"><div class="section-heading"><div><p class="eyebrow" id="briefing-label">WORLD HEADLINES</p><h2>Latest coverage</h2></div><span class="source-badge" id="briefing-source">BBC News</span></div><div id="briefing-news" class="news-list" aria-live="polite"><p class="loading-note">Loading headlines…</p></div></article>
+            <aside class="briefing-aside"><p class="eyebrow">A NOTE ON SOURCES</p><h2>Start with the original report.</h2><p>World and Middle East items come directly from BBC News RSS feeds; Jordan items come from Jordan News RSS. Daybook displays publisher headlines and summaries without generating or verifying them.</p><p>Jordan weather is provided separately by Open-Meteo. Official Jordan government alerts, legal notices, and event listings are not integrated yet.</p></aside>
+          </div>
+        </section>
+
+        <section class="page" id="page-career">
+          <div class="page-heading"><div><p class="eyebrow">PRIVATE CAREER BRIEF</p><h1>Career watch</h1><p class="lead">Capture your experience and future direction in a profile you can edit at any time.</p></div><span class="status-tag">LOCAL ONLY · SEARCH NOT CONNECTED</span></div>
+          <div class="career-layout"><article class="brief-section form-panel"><p class="eyebrow">YOUR PROFILE</p><h2>What should opportunities look like?</h2><p class="muted-copy">For now, enter notes as text. Your CV and goals stay in this browser and are not sent to any service.</p>
+            <form id="career-form"><label for="experience">Experience / CV notes</label><textarea id="experience" rows="6" placeholder="Roles, skills, industries, and achievements you want to highlight"></textarea><label for="career-goals">Future plan</label><textarea id="career-goals" rows="5" placeholder="Roles, sectors, locations, and goals you have in mind"></textarea><div class="form-actions"><span id="profile-save-status" class="save-status" aria-live="polite"></span><button class="button button-dark" type="submit">Save on this device</button></div></form>
+          </article><aside class="briefing-aside role-aside"><span class="round-icon lavender">✳</span><p class="eyebrow">ROLE MATCHES</p><h2>Job search is not connected yet</h2><p>No CV is uploaded, no public job source is selected, and there is no scheduled search. This version will not present sample roles as live opportunities.</p><div class="local-note"><strong>Your data stays local</strong><span>Role search will need a separate source and an explicit choice about what profile information can be shared.</span></div></aside></div>
+        </section>
+
+        <section class="page" id="page-study">
+          <div class="page-heading"><div><p class="eyebrow">ILLINOIS GIES COLLEGE · iMSM</p><h1>Your study space</h1><p class="lead">Plan a manageable week and keep personal study notes close at hand.</p></div><span class="status-tag">SAVED IN THIS BROWSER</span></div>
+          <div class="study-layout"><article class="brief-section study-plan-panel"><div class="section-heading"><div><p class="eyebrow">THIS WEEK</p><h2>Build your study rhythm</h2></div><span class="round-icon lavender">▤</span></div><p class="muted-copy">Starter tasks are examples. Adjust them to your actual course calendar.</p><div class="progress-label"><span>Weekly progress</span><strong id="study-progress-label-page">0 of 3</strong></div><div class="progress-track"><span id="study-progress-bar-page"></span></div><div id="study-page-tasks" class="task-list"></div></article>
+            <article class="brief-section study-notes-panel"><p class="eyebrow">STUDY NOTES</p><h2>Make this space yours</h2><label for="study-notes">What are you working through?</label><textarea id="study-notes" rows="11" placeholder="Capture questions, concepts to revisit, or a note to bring to class."></textarea><div class="form-actions"><span id="notes-save-status" class="save-status" aria-live="polite"></span><button class="button button-dark" id="save-study-notes" type="button">Save notes</button></div><div class="integrity-note"><span>ⓘ</span><p>Use study support to organize and understand course material. Follow your program’s rules for collaboration and academic integrity.</p></div></article></div>
+        </section>
+
+        <section class="page" id="page-settings">
+          <div class="page-heading"><div><p class="eyebrow">ACCOUNT CONNECTIONS</p><h1>Connections & settings</h1><p class="lead">Connect Gmail or Outlook through the provider’s official sign-in. Enter credentials once; saved values are hidden and remain on this computer.</p></div></div>
+          <div class="settings-grid"><article class="brief-section provider-card"><div class="section-heading"><div><p class="eyebrow">GOOGLE</p><h2>Gmail</h2></div><span class="provider-symbol google-symbol">G</span></div><p>Official Google OAuth with Gmail read-only access. Daybook retrieves recent inbox message details and short previews.</p><div id="google-connection" class="provider-state">Checking connection…</div><a class="button button-dark connect-link" id="google-connect" href="/api/auth/google">Connect Gmail</a><button class="button button-outline disconnect-button" id="google-disconnect" type="button" hidden>Disconnect Gmail</button><span id="google-disconnect-status" class="disconnect-status" aria-live="polite"></span></article>
+            <article class="brief-section provider-card"><div class="section-heading"><div><p class="eyebrow">MICROSOFT</p><h2>Outlook / Microsoft 365</h2></div><span class="provider-symbol microsoft-symbol">M</span></div><p>Official Microsoft sign-in using delegated Mail.Read access. Daybook does not request mail sending or editing permissions.</p><div id="microsoft-connection" class="provider-state">Checking connection…</div><a class="button button-dark connect-link" id="microsoft-connect" href="/api/auth/microsoft">Connect Outlook</a><button class="button button-outline disconnect-button" id="microsoft-disconnect" type="button" hidden>Disconnect Outlook</button><span id="microsoft-disconnect-status" class="disconnect-status" aria-live="polite"></span></article>
+            <article class="brief-section oauth-setup"><p class="eyebrow">ONE-TIME SETUP</p><h2>Set up provider credentials</h2><p>Enter each provider’s credentials once. Daybook keeps the full client IDs locally for sign-in, stores Google’s secret with Windows DPAPI for your Windows user, and only displays the last four characters of each saved ID. Outlook uses Microsoft’s public-client flow and does not use a client secret.</p>
+              <details><summary>Google: create a Gmail OAuth client</summary><ol><li><a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer">Open Google Cloud Console</a>, select a project, and enable the Gmail API.</li><li>Set up the OAuth consent screen and add your Google account as a test user if the app is in testing.</li><li>Create a standard OAuth client with application type <strong>Desktop app</strong>. Do not select the AI-powered-agent option.</li><li>Copy the <code>client_id</code> and <code>client_secret</code> values from the Desktop client JSON into the fields below.</li></ol></details>
+              <details><summary>Microsoft: register an Outlook app</summary><ol><li><a href="https://entra.microsoft.com/" target="_blank" rel="noopener noreferrer">Open Microsoft Entra</a> and create an app registration for the account types you use.</li><li>Add the <strong>Mobile and desktop applications</strong> platform with redirect URI <code>http://localhost:8787/</code>.</li><li>Allow public client flows and add delegated <strong>Mail.Read</strong> permission, then copy the Application (client) ID below. A client secret is not required for this public-client flow.</li></ol></details>
+              <div id="google-credentials-summary" class="credential-summary" hidden><span id="google-credentials-mask"></span></div><span id="google-credentials-save-status" class="save-status" aria-live="polite"></span><button class="button button-outline credential-replace" id="replace-google-credentials" type="button" hidden>Replace Gmail credentials</button>
+              <form id="google-credentials-form" class="client-id-form" autocomplete="off" hidden><label for="google-client-id">Google OAuth client ID</label><input id="google-client-id" name="googleClientId" type="text" autocomplete="off" spellcheck="false" required /><label for="google-client-secret">Google OAuth client secret</label><input id="google-client-secret" name="googleClientSecret" type="password" autocomplete="off" required /><p class="credentials-note">The secret is encrypted with Windows DPAPI for your Windows user and is never returned to the browser after saving.</p><div class="form-actions"><button class="button button-dark" id="save-google-credentials" type="submit">Save Gmail credentials</button><button class="button button-outline" id="cancel-google-credentials" type="button">Cancel</button></div></form>
+              <div id="microsoft-credentials-summary" class="credential-summary" hidden><span id="microsoft-credentials-mask"></span></div><span id="client-id-save-status" class="save-status" aria-live="polite"></span><button class="button button-outline credential-replace" id="replace-microsoft-credentials" type="button" hidden>Replace Outlook client ID</button>
+              <form id="client-id-form" class="client-id-form" hidden><label for="microsoft-client-id">Microsoft Application (client) ID</label><input id="microsoft-client-id" name="microsoftClientId" type="text" autocomplete="off" spellcheck="false" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" required /><div class="form-actions"><button class="button button-dark" id="save-client-ids" type="submit">Save Outlook client ID</button><button class="button button-outline" id="cancel-client-id" type="button">Cancel</button></div></form>
+            </article>
+            <article class="brief-section privacy-settings"><p class="eyebrow">HOW DATA IS HANDLED</p><h2>Local-first, with explicit account access</h2><p>OAuth tokens are stored in a file protected with Windows DPAPI for your Windows user. Mail requests go directly from this local app to Google or Microsoft. Public news feeds are fetched from BBC News and Jordan News; weather comes from Open-Meteo. Career and study notes stay in this browser.</p><button id="clear-local-data" class="button button-outline danger-button">Clear local profile & study data</button></article></div>
+          <p class="privacy-footnote">Mailbox tokens are stored in <code>%LOCALAPPDATA%\PersonalAide\tokens.bin</code>. Google’s client secret is stored separately in a DPAPI-protected file. Full client IDs remain on this computer for OAuth; Daybook never sends them back to the browser after saving. Disconnect removes the local mailbox token only; revoke Daybook separately in your Google or Microsoft account’s app permissions to remove the provider authorization.</p>
+        </section>
+      </div>
+    </main>
+  </div>
   <script src="app.js"></script>
 </body>
 </html>
