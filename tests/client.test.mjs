@@ -8,7 +8,8 @@ import { createUnreadCounts } from '../js/unread-counts.js';
 import { createLocalMailRead } from '../js/local-mail-read.js';
 import { createStore, normalizeTasks, STARTER_TASKS, DEFAULT_LOCATION, STORAGE_KEYS } from '../js/store.js';
 import { arrangeNewsForDisplay, mergeBriefing, articlesForTopic, NEWS_FEEDS, createBriefingSnapshotLoader, selectBriefing } from '../js/news.js';
-import { jordanToday, monthDays, upcomingEventsForMonth } from '../js/events.js';
+import { jordanToday, monthDays, upcomingEventsForMonth, calendarEventsForMonth } from '../js/events.js';
+import { perigonCategory, groupPerigonLeads, perigonTitle, createPerigonDiscards, createPerigonCalendar } from '../js/perigon.js';
 
 const memoryStorage = () => {
   const map = new Map();
@@ -19,6 +20,65 @@ const memoryStorage = () => {
   };
 };
 const reply = (status, body) => async () => ({ ok: status < 400, status, json: async () => body });
+
+test('Perigon entries use post context for titles and categories', () => {
+  assert.equal(perigonCategory({ context: 'Join our pottery workshop in Amman' }), 'Workshops and classes');
+  assert.equal(perigonCategory({ context: 'مهرجان عمان' }), 'Festivals');
+  assert.equal(perigonCategory({ kind: 'Possible concert' }), 'Music and concerts');
+  assert.equal(perigonTitle({ context: 'Join our pottery workshop in Amman' }), 'Join our pottery workshop in Amman');
+  assert.equal(perigonTitle({ kind: 'Possible concert' }), 'concert');
+  assert.equal(perigonTitle({ context: 'x'.repeat(120) }), `${'x'.repeat(97)}...`);
+});
+
+test('Perigon categories keep their order when the first entry is discarded', () => {
+  const entries = [
+    { url: 'concert-1', lead: { context: 'Concert' } },
+    { url: 'workshop', lead: { context: 'Workshop' } },
+    { url: 'concert-2', lead: { context: 'Concert' } },
+    { url: 'other', lead: { context: 'Event' } }
+  ];
+  const before = [...groupPerigonLeads(entries).keys()];
+  const after = [...groupPerigonLeads(entries.filter(entry => entry.url !== 'concert-1')).keys()];
+  assert.deepEqual(before, ['Music and concerts', 'Workshops and classes', 'Other events']);
+  assert.deepEqual(after, before);
+});
+
+test('discarded Perigon entries persist independently by URL', () => {
+  const storage = memoryStorage();
+  const first = createPerigonDiscards(storage);
+  first.add('https://www.instagram.com/reel/one/');
+  first.add('https://www.instagram.com/reel/one/');
+  assert.deepEqual(createPerigonDiscards(storage).list(), ['https://www.instagram.com/reel/one/']);
+  const failing = createPerigonDiscards({ getItem: () => null, setItem: () => { throw new Error('storage full'); } });
+  assert.throws(() => failing.add('https://www.instagram.com/reel/two/'), /storage full/);
+});
+
+test('Perigon calendar entries persist, support multiple dates and can be removed', () => {
+  const storage = memoryStorage();
+  const calendar = createPerigonCalendar(storage);
+  const url = 'https://www.instagram.com/reel/one/';
+  calendar.add(url, 'Workshop', '2027-01-10');
+  calendar.add(url, 'Workshop', '2027-01-10');
+  calendar.add(url, 'Workshop', '2027-01-11');
+  assert.equal(createPerigonCalendar(storage).list().length, 2);
+  assert.throws(() => calendar.add(url, 'Workshop', '2027-02-29'), /valid date/);
+  calendar.remove(url, '2027-01-10');
+  assert.deepEqual(calendar.list(), [{ url, title: 'Workshop', date: '2027-01-11' }]);
+  const failing = createPerigonCalendar({ getItem: () => null, setItem: () => { throw new Error('storage full'); } });
+  assert.throws(() => failing.add(url, 'Workshop', '2027-01-11'), /storage full/);
+});
+
+test('calendar includes saved Perigon entries for the chosen month even when sources are empty', () => {
+  const saved = [
+    { url: 'https://www.instagram.com/reel/one/', title: 'Past workshop', date: '2027-01-01' },
+    { url: 'https://www.instagram.com/reel/two/', title: 'Later', date: '2027-02-01' }
+  ];
+  const events = calendarEventsForMonth([], saved, 2027, 0, '2027-01-10');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].startDate, '2027-01-01');
+  assert.equal(events[0].perigonCalendar, true);
+  assert.match(events[0].source, /Date chosen by you/);
+});
 
 test('Jordan event calendar uses local dates and handles leap years', () => {
   assert.equal(jordanToday(new Date('2026-12-31T22:30:00Z')), '2027-01-01');

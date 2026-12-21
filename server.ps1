@@ -301,14 +301,41 @@ function Get-PerigonKeywords {
     [regex]::Unescape('\u0641\u0639\u0627\u0644\u064a\u0627\u062a \u0627\u0644\u0623\u0631\u062f\u0646'))
 }
 
+function ConvertTo-PerigonTimestamp {
+  param($Value)
+  if ($Value -is [datetimeoffset]) { return $Value.ToUniversalTime() }
+  if ($Value -is [datetime] -and $Value.Kind -ne [DateTimeKind]::Unspecified) {
+    return ([datetimeoffset]$Value).ToUniversalTime()
+  }
+  if ($Value -isnot [string] -or $Value -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$') { return $null }
+  $timestamp = [datetimeoffset]::MinValue
+  if (-not [datetimeoffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$timestamp)) { return $null }
+  return $timestamp.ToUniversalTime()
+}
+
+function Test-RecentPerigonTimestamp {
+  param($Value, [datetimeoffset]$Now)
+  $published = ConvertTo-PerigonTimestamp $Value
+  return $null -ne $published -and $published -ge $Now.AddDays(-7) -and $published -le $Now
+}
+
 function ConvertFrom-PerigonPosts {
   param($Response)
   if ($null -eq $Response -or $Response.error -or ($null -ne $Response.status -and $Response.status -ne 200) -or $null -eq $Response.results -or $Response.results -isnot [array]) { throw 'Perigon returned an unrecognized response.' }
-  $posts = @($Response.results | ForEach-Object {
-    $text = @([string]$_.caption, [string]$_.transcript) + @($_.onScreenText | Where-Object { $_ -is [string] })
-    [pscustomobject]@{ caption = ($text -join ' '); url = [string]$_.url; ownerUsername = [string]$_.profileHandle }
-  })
-  return @(ConvertFrom-HasDataReels ([pscustomobject]@{ reels = $posts }) 'Perigon')
+  foreach ($post in $Response.results) {
+    $text = @([string]$post.caption, [string]$post.transcript) + @($post.onScreenText | Where-Object { $_ -is [string] })
+    $combined = ($text -join ' ') -replace '\s+', ' '
+    $combined = $combined.Trim()
+    $reel = [pscustomobject]@{ caption = $combined; url = [string]$post.url; ownerUsername = [string]$post.profileHandle }
+    foreach ($lead in @(ConvertFrom-HasDataReels ([pscustomobject]@{ reels = @($reel) }) 'Perigon')) {
+      $context = if ($combined.Length -gt 320) { $combined.Substring(0, 317).TrimEnd() + '...' } else { $combined }
+      $published = ConvertTo-PerigonTimestamp $post.publishedAt
+      $publishedAt = if ($null -ne $published) { $published.ToString('o') } else { '' }
+      $lead | Add-Member -NotePropertyName context -NotePropertyValue $context
+      $lead | Add-Member -NotePropertyName publishedAt -NotePropertyValue $publishedAt
+      $lead
+    }
+  }
 }
 
 function Get-PerigonSettings {
@@ -343,18 +370,26 @@ function Get-PerigonLeads {
   Invoke-WithPerigonLock {
     $state = Read-PerigonState
     if (-not $state.key) { return [pscustomobject]@{ configured = $false; leads = @(); warnings = @() } }
-    $now = [datetime]::UtcNow
+    $now = [datetimeoffset]::UtcNow
     $state.attempts = @($state.attempts | Where-Object {
       $parsed = [datetime]::MinValue
-      [datetime]::TryParse([string]$_, [ref]$parsed) -and $parsed.ToUniversalTime() -gt $now.AddHours(-24)
+      [datetime]::TryParse([string]$_, [ref]$parsed) -and $parsed.ToUniversalTime() -gt $now.UtcDateTime.AddHours(-24)
     })
+    $nextAttemptAt = $null
+    if ($state.nextAttemptAt) {
+      $nextAttemptAt = ConvertTo-PerigonTimestamp $state.nextAttemptAt
+      if ($null -eq $nextAttemptAt) { throw 'Saved Perigon unlock time is invalid.' }
+    }
     Write-PerigonState $state
-    if ($state.attempts.Count -eq 0) {
+    $canScan = if ($null -ne $nextAttemptAt) { $now -ge $nextAttemptAt } else { $state.attempts.Count -eq 0 }
+    if ($canScan) {
       $state.attempts = @($now.ToString('o'))
+      $state | Add-Member -NotePropertyName nextAttemptAt -NotePropertyValue $null -Force
       Write-PerigonState $state
       try {
         $query = @(Get-PerigonKeywords | ForEach-Object { 'keywords=' + (Encode-QueryValue $_) }) -join '&'
-        $uri = 'https://api.perigon.io/v1/social/instagram/posts?' + $query + '&country=JO&limit=100'
+        $from = $now.AddDays(-7).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [Globalization.CultureInfo]::InvariantCulture)
+        $uri = 'https://api.perigon.io/v1/social/instagram/posts?' + $query + '&country=JO&limit=100&from=' + (Encode-QueryValue $from)
         $response = Invoke-RestMethod -Method Get -Uri $uri -Headers @{ 'x-api-key' = [string]$state.key } -TimeoutSec 12 -MaximumRedirection 0
         $state.leads = @(ConvertFrom-PerigonPosts $response)
         $state.failed = $false
@@ -367,9 +402,59 @@ function Get-PerigonLeads {
     $warnings = @()
     if ($state.failed) { $warnings += 'Could not search Perigon; check your key, credits and connection. Saved results may be stale; the next attempt is after 24 hours.' }
     if ($state.needsRescan) { $warnings += 'Previous results were cleared because they were not restricted to Jordan. The updated search runs when the 24-hour limit permits.' }
+    if ($null -ne $nextAttemptAt -and -not $canScan) { $warnings += "The next Perigon search is available at $($nextAttemptAt.UtcDateTime.ToString('yyyy-MM-dd HH:mm')) UTC." }
     $seen = @{}
-    $uniqueLeads = @($state.leads | Where-Object { if ($seen.ContainsKey($_.url)) { $false } else { $seen[$_.url] = $true; $true } })
+    $undated = 0
+    $uniqueLeads = @($state.leads | Where-Object {
+      if ($null -eq (ConvertTo-PerigonTimestamp $_.publishedAt)) { $undated++; return $false }
+      if (-not (Test-RecentPerigonTimestamp $_.publishedAt $now) -or $seen.ContainsKey($_.url)) { return $false }
+      $seen[$_.url] = $true
+      return $true
+    })
+    if ($undated) { $warnings += 'Some saved entries have no publication date and are hidden. A new search will find recent posts when the 24-hour limit permits.' }
     [pscustomobject]@{ configured = $true; leads = $uniqueLeads; warnings = @($warnings) }
+  }
+}
+
+function ConvertFrom-InstagramEmbed {
+  param([string]$Html)
+  $match = [regex]::Match($Html, '(?s)<div class="Caption">(.*?)(?=<div class="CaptionComments"|</div>)')
+  if (-not $match.Success) { throw 'Instagram did not provide a public caption.' }
+  $caption = $match.Groups[1].Value -replace '(?s)^\s*<a\b[^>]*>.*?</a>', '' -replace '<[^>]+>', ' '
+  $caption = ([Net.WebUtility]::HtmlDecode($caption) -replace '\s+', ' ').Trim()
+  if (-not $caption) { throw 'Instagram did not provide a public caption.' }
+  if ($caption.Length -gt 320) { return $caption.Substring(0, 317).TrimEnd() + '...' }
+  return $caption
+}
+
+function Get-InstagramEmbed {
+  param([string]$Url)
+  $response = Invoke-WebRequest -Method Get -Uri $Url -UseBasicParsing -TimeoutSec 12 -MaximumRedirection 0
+  $html = [Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray())
+  return ConvertFrom-InstagramEmbed $html
+}
+
+function Get-PerigonEntryContext {
+  param([string]$Url)
+  if ($Url -notmatch '^https://(?:www\.)?instagram\.com/(p|reel)/([a-zA-Z0-9_-]+)/?$') { throw 'Invalid Instagram entry URL.' }
+  $embedUrl = "https://www.instagram.com/$($Matches[1])/$($Matches[2])/embed/captioned/"
+  $existing = Invoke-WithPerigonLock {
+    $state = Read-PerigonState
+    $lead = @($state.leads | Where-Object { $_.url -ceq $Url } | Select-Object -First 1)
+    if (-not $lead.Count) { throw 'This entry is no longer in the saved Perigon results.' }
+    return [string]$lead[0].context
+  }
+  if ($existing) { return [pscustomobject]@{ context = $existing } }
+  $context = Get-InstagramEmbed $embedUrl
+  Invoke-WithPerigonLock {
+    $state = Read-PerigonState
+    $leads = @($state.leads | Where-Object { $_.url -ceq $Url })
+    if (-not $leads.Count) { throw 'This entry is no longer in the saved Perigon results.' }
+    foreach ($lead in $leads) {
+      if (-not $lead.context) { $lead | Add-Member -NotePropertyName context -NotePropertyValue $context -Force }
+    }
+    Write-PerigonState $state
+    [pscustomobject]@{ context = [string]$leads[0].context }
   }
 }
 
@@ -1424,7 +1509,7 @@ function Invoke-Request {
     Write-JsonResponse $Context 410 @{ error = 'HasData is disabled.' }
     return
   }
-  if ($request.HttpMethod -eq 'POST' -and $path -in @('/api/perigon/settings', '/api/perigon/scan')) {
+  if ($request.HttpMethod -eq 'POST' -and $path -in @('/api/perigon/settings', '/api/perigon/scan', '/api/perigon/context')) {
     if ($request.Headers['Origin'] -ne $script:BaseUrl -or $request.ContentType -notlike 'application/json*') {
       Write-JsonResponse $Context 403 @{ error = 'Instagram requests must come from this local app.' }
       return
@@ -1433,6 +1518,13 @@ function Invoke-Request {
       if ($path -eq '/api/perigon/settings') {
         Set-PerigonSettings $Context
         Write-JsonResponse $Context 200 @{ ok = $true }
+      } elseif ($path -eq '/api/perigon/context') {
+        if ($request.ContentLength64 -gt 4096 -or $request.ContentLength64 -lt 0) { throw 'Instagram request is too large.' }
+        $reader = New-Object IO.StreamReader($request.InputStream, $request.ContentEncoding)
+        try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        if ($body.Length -gt 4096) { throw 'Instagram request is too large.' }
+        try { $data = $body | ConvertFrom-Json -ErrorAction Stop } catch { throw 'Instagram request was not valid JSON.' }
+        Write-JsonResponse $Context 200 (Get-PerigonEntryContext ([string]$data.url))
       } else {
         Write-JsonResponse $Context 200 (Get-PerigonLeads)
       }
