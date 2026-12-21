@@ -23,3 +23,14 @@ export function upcomingEventsForMonth(events, year, month, today) {
   ).sort((a, b) => Number(a.startDate < today) - Number(b.startDate < today)
     || a.startDate.localeCompare(b.startDate) || a.title.localeCompare(b.title));
 }
+
+export function calendarEventsForMonth(events, saved, year, month, today) {
+  const prefix = `${year}-${String(month + 1).padStart(2, '0')}-`;
+  const manual = saved.filter(entry => entry.date.startsWith(prefix)).map(entry => ({
+    title: entry.title, url: entry.url, startDate: entry.date, endDate: entry.date,
+    source: 'Instagram via Perigon · Date chosen by you · Verify details', perigonCalendar: true
+  }));
+  return [...upcomingEventsForMonth(events, year, month, today), ...manual]
+    .sort((a, b) => Number(a.startDate < today) - Number(b.startDate < today)
+      || a.startDate.localeCompare(b.startDate) || a.title.localeCompare(b.title));
+}

@@ -6,7 +6,8 @@ import { createStore, STORAGE_KEYS } from './js/store.js';
 import { createUnreadCounts } from './js/unread-counts.js';
 import { createLocalMailRead } from './js/local-mail-read.js';
 import { arrangeNewsForDisplay, createBriefingSnapshotLoader, selectBriefing } from './js/news.js';
-import { jordanToday, monthDays, upcomingEventsForMonth } from './js/events.js';
+import { jordanToday, monthDays, calendarEventsForMonth } from './js/events.js';
+import { groupPerigonLeads, perigonTitle, createPerigonDiscards, createPerigonCalendar } from './js/perigon.js';
 
 const themeKey = 'daybook-theme';
 const themeQuery = window.matchMedia('(prefers-color-scheme: dark)');
@@ -35,6 +36,8 @@ const storageKeys = STORAGE_KEYS;
 const store = createStore();
 const unreadCounts = createUnreadCounts();
 const localMailRead = createLocalMailRead(localStorage);
+const perigonDiscards = createPerigonDiscards(localStorage);
+const perigonCalendar = createPerigonCalendar(localStorage);
 const unreadSnapshots = new Map();
 const unreadRequests = new Map();
 const selectedMessages = new Set();
@@ -56,6 +59,8 @@ let selectedProvider = localStorage.getItem('daybook-selected-provider') || 'goo
 let selectedOverviewTopic = 'for-you';
 let selectedBriefingTopic = 'for-you';
 let eventsData = null;
+let instagramResult = null;
+let instagramContextLoading = false;
 let eventsMonth = jordanToday().slice(0, 7);
 let selectedEventDay = '';
 
@@ -182,7 +187,15 @@ function renderEvents() {
   const month = monthNumber - 1;
   const { leading, days } = monthDays(year, month);
   const today = jordanToday();
-  const events = upcomingEventsForMonth(eventsData || [], year, month, today);
+  const personalStatus = document.getElementById('events-personal-status');
+  let saved = [];
+  try {
+    saved = perigonCalendar.list();
+    personalStatus.textContent = '';
+  } catch (error) {
+    personalStatus.textContent = `Could not load saved calendar entries: ${error.message}`;
+  }
+  const events = calendarEventsForMonth(eventsData || [], saved, year, month, today);
   const monthLabel = new Intl.DateTimeFormat('en', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(Date.UTC(year, month, 1)));
   document.getElementById('events-month').textContent = monthLabel;
   document.getElementById('events-list-title').textContent = selectedEventDay
@@ -199,6 +212,7 @@ function renderEvents() {
     button.classList.toggle('has-events', count > 0);
     button.classList.toggle('selected', selectedEventDay === day);
     button.classList.toggle('today', day === today);
+    if (day === today) button.setAttribute('aria-current', 'date');
     button.dataset.date = day;
     button.setAttribute('aria-pressed', String(selectedEventDay === day));
     const label = new Intl.DateTimeFormat('en', { dateStyle: 'full', timeZone: 'UTC' }).format(new Date(`${day}T00:00:00Z`));
@@ -212,9 +226,9 @@ function renderEvents() {
   });
   const list = document.getElementById('events-list');
   list.replaceChildren();
-  if (!eventsData) return;
   const visible = selectedEventDay ? events.filter(event => event.startDate === selectedEventDay) : events;
   if (!visible.length) {
+    if (!eventsData) return;
     list.append(makeElement('p', 'empty-note', selectedEventDay ? 'No listed events start on this date.' : 'No upcoming events were found for this month.'));
     return;
   }
@@ -238,6 +252,20 @@ function renderEvents() {
     const location = [event.venue, event.city].filter(Boolean).join(' · ');
     if (location) item.append(makeElement('p', 'event-location', location));
     item.append(makeElement('p', 'event-source', event.source));
+    if (event.perigonCalendar) {
+      const remove = makeElement('button', 'text-button perigon-discard', 'Remove from calendar');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', `Remove ${event.title} from calendar`);
+      remove.addEventListener('click', () => {
+        try {
+          perigonCalendar.remove(event.url, event.startDate);
+          renderEvents();
+        } catch (error) {
+          personalStatus.textContent = `Could not remove calendar entry: ${error.message}`;
+        }
+      });
+      item.append(remove);
+    }
     list.append(item);
   });
 }
@@ -269,31 +297,156 @@ async function loadInstagramEvents() {
     if (!Array.isArray(result.leads) || !Array.isArray(result.warnings)) throw new Error('Instagram results were invalid.');
     if (!isCurrent()) return;
     container.replaceChildren();
+    instagramResult = null;
+    document.getElementById('fetch-perigon-context').disabled = true;
     if (!result.configured) {
       container.append(makeElement('p', 'empty-note', 'Add your Perigon API key in Connections & settings.'));
       return;
     }
-    result.warnings.forEach(warning => container.append(makeElement('p', 'inline-error-text', warning)));
-    if (!result.leads.length && !result.warnings.length) container.append(makeElement('p', 'empty-note', 'No matching posts found. Searches and text filtering can miss events.'));
-    result.leads.forEach(lead => {
-      const url = safeUrl(lead.url);
-      if (!url) return;
-      const item = makeElement('article', 'event-item');
-      const heading = makeElement('h3');
-      const link = makeElement('a', '', lead.kind || 'Possible event');
-      link.href = url;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      heading.append(link);
-      item.append(heading);
-      if (lead.possibleDate) item.append(makeElement('p', 'event-date', `Possible date: ${lead.possibleDate} · Verify in post`));
-      item.append(makeElement('p', 'event-source', `${lead.account ? `@${lead.account} · ` : ''}Instagram via Perigon · Verify details`));
-      container.append(item);
-    });
+    instagramResult = result;
+    renderInstagramEvents(container, result);
   } catch (error) {
     if (isCurrent()) setError(container, 'Perigon Instagram events', error, () => loadInstagramEvents());
   }
 }
+
+function renderInstagramEvents(container, result) {
+  const discarded = new Set(perigonDiscards.list());
+  const expanded = new Set(Array.from(container.querySelectorAll('details.perigon-category[open]'), group => group.dataset.category));
+  container.replaceChildren();
+  result.warnings.forEach(warning => container.append(makeElement('p', 'inline-error-text', warning)));
+  const entries = [];
+  result.leads.forEach(lead => {
+    const url = safeUrl(lead.url);
+    if (!url || discarded.has(url)) return;
+    entries.push({ lead, url });
+  });
+  const groups = groupPerigonLeads(entries);
+  if (!groups.size && !result.warnings.length) container.append(makeElement('p', 'empty-note', result.leads.length ? 'No entries remain after discarding.' : 'No matching posts found. Searches and text filtering can miss events.'));
+  groups.forEach((leads, category) => {
+    const group = makeElement('details', 'perigon-category');
+    group.dataset.category = category;
+    group.open = expanded.has(category);
+    group.append(makeElement('summary', '', `${category} (${leads.length})`));
+    const grid = makeElement('div', 'perigon-grid');
+    leads.forEach(({ lead, url }) => {
+      const item = makeElement('article', 'event-item perigon-entry');
+      const content = makeElement('div', 'perigon-entry-content');
+      const heading = makeElement('h3');
+      const link = makeElement('a', '', perigonTitle(lead));
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      heading.append(link);
+      content.append(heading);
+      content.append(makeElement('p', 'event-location', lead.context || 'Details are unavailable for this saved entry. New searches include an excerpt when available.'));
+      if (lead.possibleDate) content.append(makeElement('p', 'event-date', `Date mentioned: ${lead.possibleDate} · Verify in post`));
+      content.append(makeElement('p', 'event-source', `${lead.account ? `@${lead.account} · ` : ''}Instagram via Perigon · Verify details`));
+      const actions = makeElement('div', 'perigon-entry-actions');
+      const picker = makeElement('div', 'perigon-picker');
+      const dateInput = makeElement('input');
+      dateInput.type = 'date';
+      dateInput.className = 'perigon-date-input';
+      dateInput.setAttribute('aria-label', `Choose a calendar date for ${perigonTitle(lead)}`);
+      dateInput.tabIndex = -1;
+      const add = makeElement('button', 'button button-outline', 'Add to calendar');
+      add.type = 'button';
+      const calendarStatus = makeElement('span', 'save-status');
+      calendarStatus.setAttribute('role', 'status');
+      add.addEventListener('click', () => {
+        dateInput.value = '';
+        if (typeof dateInput.showPicker === 'function') {
+          try {
+            dateInput.showPicker();
+            return;
+          } catch (error) {
+            calendarStatus.textContent = `Choose a date below: ${error.message}`;
+          }
+        }
+        dateInput.classList.add('perigon-date-fallback');
+        dateInput.tabIndex = 0;
+        dateInput.focus();
+      });
+      dateInput.addEventListener('change', () => {
+        if (!dateInput.value) return;
+        try {
+          perigonCalendar.add(url, perigonTitle(lead), dateInput.value);
+          eventsMonth = dateInput.value.slice(0, 7);
+          selectedEventDay = dateInput.value;
+          renderEvents();
+          calendarStatus.textContent = 'Added to the Jordan calendar on this device.';
+          calendarStatus.classList.remove('save-error');
+        } catch (error) {
+          calendarStatus.textContent = `Could not add to calendar: ${error.message}`;
+          calendarStatus.classList.add('save-error');
+        }
+      });
+      picker.append(add, dateInput);
+      const discard = makeElement('button', 'text-button perigon-discard', 'Discard');
+      discard.type = 'button';
+      discard.setAttribute('aria-label', `Discard ${perigonTitle(lead)}`);
+      discard.addEventListener('click', () => {
+        try {
+          perigonDiscards.add(url);
+          renderInstagramEvents(container, result);
+        } catch (error) {
+          const message = makeElement('p', 'inline-error-text', `Could not discard entry: ${error.message}`);
+          message.setAttribute('role', 'alert');
+          actions.append(message);
+        }
+      });
+      actions.append(picker, discard, calendarStatus);
+      item.append(content, actions);
+      grid.append(item);
+    });
+    group.append(grid);
+    container.append(group);
+  });
+  document.getElementById('fetch-perigon-context').disabled = instagramContextLoading
+    || !result.leads.some(lead => safeUrl(lead.url) && !discarded.has(safeUrl(lead.url)) && !lead.context);
+}
+
+document.getElementById('fetch-perigon-context').addEventListener('click', async () => {
+  const result = instagramResult;
+  if (!result || instagramContextLoading) return;
+  const status = document.getElementById('perigon-context-status');
+  const button = document.getElementById('fetch-perigon-context');
+  let discarded;
+  try { discarded = new Set(perigonDiscards.list()); } catch (error) {
+    status.textContent = `Could not read discarded entries: ${error.message}`;
+    return;
+  }
+  const missing = result.leads.filter(lead => safeUrl(lead.url) && !discarded.has(safeUrl(lead.url)) && !lead.context);
+  instagramContextLoading = true;
+  button.disabled = true;
+  let saved = 0;
+  let failed = 0;
+  let firstError = '';
+  try {
+    for (const [index, lead] of missing.entries()) {
+      if (instagramResult !== result) {
+        firstError = 'Results changed while fetching context; run this again for the current entries.';
+        break;
+      }
+      status.textContent = `Checking Instagram captions: ${index + 1} of ${missing.length}…`;
+      try {
+        const response = await requestJson('/api/perigon/context', { method: 'POST', body: { url: lead.url } });
+        if (typeof response.context !== 'string' || !response.context.trim()) throw new Error('Instagram returned an empty caption.');
+        lead.context = response.context;
+        saved++;
+      } catch (error) {
+        failed++;
+        if (!firstError) firstError = error.message;
+        if (/\b(403|429)\b/.test(error.message) || error.status === 0) break;
+      }
+      if (instagramResult === result) renderInstagramEvents(document.getElementById('perigon-events'), result);
+    }
+    status.textContent = `Retrieved context for ${saved} ${saved === 1 ? 'entry' : 'entries'}.${failed ? ` ${failed} unavailable.` : ''}${firstError ? ` ${firstError}` : ''}`;
+  } finally {
+    instagramContextLoading = false;
+    if (instagramResult) renderInstagramEvents(document.getElementById('perigon-events'), instagramResult);
+  }
+});
 
 async function loadPerigonSettings() {
   const result = await requestJson('/api/perigon/settings');
@@ -1032,6 +1185,8 @@ function showPage(name) {
   }
   if (name === 'briefing') loadBriefing(selectedBriefingTopic, document.getElementById('briefing-news'), '[data-briefing-topic]', null, 'briefing-label');
   if (name === 'events') {
+    selectedEventDay = jordanToday();
+    eventsMonth = selectedEventDay.slice(0, 7);
     renderEvents();
     if (!eventsData) loadEvents();
     loadInstagramEvents();
@@ -1082,7 +1237,8 @@ document.getElementById('refresh-brief').addEventListener('click', async () => {
   ]);
 });
 document.getElementById('refresh-news').addEventListener('click', () => refreshNewsViews());
-document.getElementById('refresh-events').addEventListener('click', () => { loadEvents(true); loadInstagramEvents(); });
+document.getElementById('refresh-events').addEventListener('click', () => loadEvents(true));
+document.getElementById('refresh-perigon-events').addEventListener('click', () => loadInstagramEvents());
 document.getElementById('events-all').addEventListener('click', () => {
   selectedEventDay = '';
   renderEvents();

@@ -3,6 +3,8 @@ $serverPath = Join-Path $PSScriptRoot '..\server.ps1'
 $ast = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $serverPath), [ref]$null, [ref]$null)
 $wanted = 'Get-LastFourDigits', 'Get-HttpStatusForError', 'ConvertTo-FeedImageUrl', 'Get-RssImage', 'ConvertFrom-RssFeed', 'Get-Briefing', 'Get-NewsFeed', 'Remove-ExpiredAuthTransactions', 'ConvertTo-Coordinate', 'Write-FileAtomic', 'Get-CachedValue', 'Get-UnreadCount', 'Get-UnreadMessageIds', 'Encode-QueryValue', 'Get-EventAttribute', 'ConvertTo-EventDate', 'ConvertFrom-EtathkaraEvents', 'Get-PlatinumlistEventUrls', 'ConvertFrom-PlatinumlistEventDetail', 'ConvertFrom-WherepicksEvents', 'ConvertFrom-PlanJordanEvents', 'Get-MissingConcertUrls', 'ConvertFrom-WherepicksEventDetail', 'Get-JordanEvents', 'Invoke-WithHasDataLock', 'Read-HasDataState', 'Write-HasDataState', 'Get-HasDataKeywords', 'ConvertFrom-HasDataReels', 'Get-HasDataSettings', 'Get-HasDataFailureReason', 'Get-HasDataLeads', 'Invoke-WithPerigonLock', 'Read-PerigonState', 'Write-PerigonState', 'Get-PerigonKeywords', 'ConvertFrom-PerigonPosts', 'Get-PerigonSettings', 'Get-PerigonLeads'
 $wanted += 'Get-ProviderConfig', 'Start-ProviderAuthorization', 'Complete-ProviderAuthorization', 'Get-AccessTokenCore', 'Get-MailMessages', 'New-RandomToken', 'ConvertTo-Base64Url'
+$wanted += 'ConvertFrom-InstagramEmbed', 'Get-InstagramEmbed', 'Get-PerigonEntryContext'
+$wanted += 'ConvertTo-PerigonTimestamp', 'Test-RecentPerigonTimestamp'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true)) {
   . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -164,9 +166,10 @@ try {
   if (Test-Path -LiteralPath $script:HasDataPath) { Remove-Item -LiteralPath $script:HasDataPath -Force }
 }
 
+$samplePublishedAt = [datetimeoffset]::UtcNow.AddMinutes(-2).ToString('o')
 $perigonPosts = [pscustomobject]@{ status = 200; results = @(
-  [pscustomobject]@{ caption = 'Join us in Amman'; onScreenText = @('Concert on 2027-01-10'); profileHandle = 'organizer'; url = 'https://www.instagram.com/p/ABC_123/' },
-  [pscustomobject]@{ caption = ''; transcript = 'Workshop on 2027-01-11'; url = 'https://www.instagram.com/reel/XYZ/' },
+  [pscustomobject]@{ caption = 'Join us in Amman'; onScreenText = @('Concert on 2027-01-10'); profileHandle = 'organizer'; url = 'https://www.instagram.com/p/ABC_123/'; publishedAt = $samplePublishedAt },
+  [pscustomobject]@{ caption = ''; transcript = 'Workshop on 2027-01-11'; url = 'https://www.instagram.com/reel/XYZ/'; publishedAt = $samplePublishedAt },
   [pscustomobject]@{ caption = 'DJ party'; url = 'https://www.instagram.com/reel/party/' },
   [pscustomobject]@{ caption = 'Concert'; url = 'https://evil.example/p/bad/' }
 ) }
@@ -174,7 +177,24 @@ $perigonLeads = @(ConvertFrom-PerigonPosts $perigonPosts)
 Assert-Equal 'Perigon recognizes event text from images and audio' 2 $perigonLeads.Count
 Assert-Equal 'Perigon extracts possible date from image text' '2027-01-10' $perigonLeads[0].possibleDate
 Assert-Equal 'Perigon retains source handle' 'organizer' $perigonLeads[0].account
-Assert-Equal 'Perigon does not save text' $null $perigonLeads[0].PSObject.Properties['caption']
+Assert-Equal 'Perigon keeps context from the caption and image text' 'Join us in Amman Concert on 2027-01-10' $perigonLeads[0].context
+Assert-Equal 'Perigon keeps transcript context' 'Workshop on 2027-01-11' $perigonLeads[1].context
+Assert-Equal 'Perigon saves the publication timestamp' $true ([bool]$perigonLeads[0].publishedAt)
+$reference = [datetimeoffset]::Parse('2026-12-22T00:00:00Z')
+Assert-Equal 'Perigon includes the seven-day boundary' $true (Test-RecentPerigonTimestamp '2026-12-15T00:00:00Z' $reference)
+Assert-Equal 'Perigon excludes posts older than seven days' $false (Test-RecentPerigonTimestamp '2026-12-14T23:59:59Z' $reference)
+Assert-Equal 'Perigon excludes future posts' $false (Test-RecentPerigonTimestamp '2026-12-22T00:00:01Z' $reference)
+Assert-Equal 'Perigon rejects undated posts' $false (Test-RecentPerigonTimestamp '' $reference)
+Assert-Equal 'Perigon rejects timestamps without a timezone' $false (Test-RecentPerigonTimestamp '2026-12-21T00:00:00' $reference)
+Assert-Equal 'Perigon handles timezone offsets' $true (Test-RecentPerigonTimestamp '2026-12-15T03:00:00+03:00' $reference)
+Assert-Equal 'Perigon does not save full caption separately' $null $perigonLeads[0].PSObject.Properties['caption']
+$longPost = [pscustomobject]@{ status = 200; results = @([pscustomobject]@{ caption = ('Concert ' + ('x' * 400)); url = 'https://www.instagram.com/reel/long/' }) }
+Assert-Equal 'Perigon limits saved context length' 320 (@(ConvertFrom-PerigonPosts $longPost)[0].context.Length)
+$embed = '<div class="Caption"><a class="CaptionUsername">organizer</a><br>Workshop &amp; art<br><a href="/tag">#amman</a><div class="CaptionComments">comments</div></div>'
+Assert-Equal 'Instagram embed extracts caption without author or comments' 'Workshop & art #amman' (ConvertFrom-InstagramEmbed $embed)
+$noCaptionRejected = $false
+try { $null = ConvertFrom-InstagramEmbed '<title>Instagram</title>' } catch { $noCaptionRejected = $true }
+Assert-Equal 'Instagram embed reports missing caption' $true $noCaptionRejected
 $badPerigonRejected = $false
 try { $null = @(ConvertFrom-PerigonPosts ([pscustomobject]@{ error = 'failure'; results = @() })) } catch { $badPerigonRejected = $true }
 Assert-Equal 'Perigon rejects error response' $true $badPerigonRejected
@@ -184,7 +204,9 @@ $script:perigonFail = $false
 function Invoke-RestMethod {
   param($Method, $Uri, $Headers, $TimeoutSec, $MaximumRedirection)
   $script:perigonCalls++
-  if ($Uri -notmatch '^https://api\.perigon\.io/v1/social/instagram/posts\?keywords=' -or $Uri -notmatch '&keywords=' -or $Uri -notmatch '&country=JO&limit=100$') { throw 'wrong Perigon request' }
+  if ($Uri -notmatch '^https://api\.perigon\.io/v1/social/instagram/posts\?keywords=' -or $Uri -notmatch '&keywords=' -or $Uri -notmatch '&country=JO&limit=100&from=([^&]+)$') { throw 'wrong Perigon request' }
+  $from = [datetimeoffset]::Parse([uri]::UnescapeDataString($Matches[1]))
+  if ([math]::Abs(([datetimeoffset]::UtcNow.AddDays(-7) - $from).TotalSeconds) -gt 10) { throw 'wrong Perigon date window' }
   if ($Headers['x-api-key'] -ne 'perigon-secret') { throw 'wrong Perigon key' }
   if ($script:perigonFail) { throw 'request failed' }
   return $perigonPosts
@@ -196,9 +218,47 @@ try {
   $firstPerigon = Get-PerigonLeads
   Assert-Equal 'Perigon makes one combined request' 1 $script:perigonCalls
   Assert-Equal 'Perigon returns matching leads' 2 @($firstPerigon.leads).Count
+  $originalEmbed = (Get-Command Get-InstagramEmbed).ScriptBlock
+  $script:embedCalls = 0
+  function Get-InstagramEmbed {
+    param([string]$Url)
+    $script:embedCalls++
+    if ($Url -ne 'https://www.instagram.com/reel/legacy/embed/captioned/') { throw 'Unexpected Instagram URL' }
+    return 'An art workshop in Amman'
+  }
+  try {
+    $state = Read-PerigonState
+    $state.leads = @([pscustomobject]@{ url = 'https://www.instagram.com/reel/legacy/'; kind = 'Possible workshop' })
+    Write-PerigonState $state
+    Assert-Equal 'Instagram context retrieves a saved entry' 'An art workshop in Amman' (Get-PerigonEntryContext 'https://www.instagram.com/reel/legacy/').context
+    Assert-Equal 'Instagram context persists in Perigon cache' 'An art workshop in Amman' (Read-PerigonState).leads[0].context
+    $null = Get-PerigonEntryContext 'https://www.instagram.com/reel/legacy/'
+    Assert-Equal 'Instagram context does not re-fetch saved captions' 1 $script:embedCalls
+    $rejected = $false
+    try { $null = Get-PerigonEntryContext 'https://www.instagram.com/reel/not-saved/' } catch { $rejected = $true }
+    Assert-Equal 'Instagram context rejects unsaved links' $true $rejected
+    $rejected = $false
+    try { $null = Get-PerigonEntryContext 'https://evil.example/reel/legacy/' } catch { $rejected = $true }
+    Assert-Equal 'Instagram context rejects foreign URLs' $true $rejected
+  } finally {
+    Set-Item Function:\Get-InstagramEmbed $originalEmbed
+    $state = Read-PerigonState
+    $state.leads = @($firstPerigon.leads)
+    Write-PerigonState $state
+  }
   $null = Get-PerigonLeads
   Assert-Equal 'Perigon respects the 24-hour limit' 1 $script:perigonCalls
   Assert-Equal 'Perigon keeps existing results while limited' 2 @((Get-PerigonLeads).leads).Count
+  $state = Read-PerigonState
+  $state.leads += @(
+    [pscustomobject]@{ url = 'https://www.instagram.com/reel/undated/'; publishedAt = '' },
+    [pscustomobject]@{ url = 'https://www.instagram.com/reel/old/'; publishedAt = [datetimeoffset]::UtcNow.AddDays(-8).ToString('o') },
+    [pscustomobject]@{ url = 'https://www.instagram.com/reel/future/'; publishedAt = [datetimeoffset]::UtcNow.AddDays(1).ToString('o') }
+  )
+  Write-PerigonState $state
+  $filteredPerigon = Get-PerigonLeads
+  Assert-Equal 'Perigon hides undated, old and future cached entries' 2 @($filteredPerigon.leads).Count
+  Assert-Equal 'Perigon explains hidden undated entries' $true ([bool]($filteredPerigon.warnings -match 'no publication date'))
   Assert-Equal 'Perigon settings do not expose API key' $null (Get-PerigonSettings).PSObject.Properties['key']
   Assert-Equal 'Perigon key is not plaintext on disk' $false ([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($script:PerigonPath)).Contains('perigon-secret'))
   $state = Read-PerigonState
@@ -225,6 +285,35 @@ try {
   Assert-Equal 'Perigon rescans after the limit expires' 3 $script:perigonCalls
   Assert-Equal 'Perigon returns new scoped results' 2 @($rescannedPerigon.leads).Count
   Assert-Equal 'Perigon clears migration warning after success' $false ([bool]($rescannedPerigon.warnings -match 'Previous results were cleared'))
+  $state = Read-PerigonState
+  $state.attempts = @()
+  $state | Add-Member -NotePropertyName nextAttemptAt -NotePropertyValue ([datetimeoffset]::UtcNow.AddMinutes(10).ToString('o')) -Force
+  Write-PerigonState $state
+  $locked = Get-PerigonLeads
+  Assert-Equal 'Perigon unlock time blocks an otherwise available scan' 3 $script:perigonCalls
+  Assert-Equal 'Perigon displays the scheduled unlock' $true ([bool]($locked.warnings -match 'next Perigon search is available'))
+  $state = Read-PerigonState
+  $state.attempts = @([datetimeoffset]::UtcNow.ToString('o'))
+  $state.nextAttemptAt = [datetimeoffset]::UtcNow.AddMinutes(-1).ToString('o')
+  Write-PerigonState $state
+  $null = Get-PerigonLeads
+  Assert-Equal 'Perigon scans at the one-time unlock despite a recent attempt' 4 $script:perigonCalls
+  Assert-Equal 'Perigon consumes the one-time unlock' $null (Read-PerigonState).nextAttemptAt
+  $null = Get-PerigonLeads
+  Assert-Equal 'Perigon restores the 24-hour limit after the unlocked scan' 4 $script:perigonCalls
+  $state = Read-PerigonState
+  $state.nextAttemptAt = [datetimeoffset]::UtcNow.AddMinutes(-1).ToString('o')
+  Write-PerigonState $state
+  $script:perigonFail = $true
+  $null = Get-PerigonLeads
+  $null = Get-PerigonLeads
+  Assert-Equal 'Perigon restores the 24-hour limit after a failed unlocked scan' 5 $script:perigonCalls
+  $state = Read-PerigonState
+  $state.nextAttemptAt = 'invalid'
+  Write-PerigonState $state
+  $invalidUnlockRejected = $false
+  try { $null = Get-PerigonLeads } catch { $invalidUnlockRejected = $true }
+  Assert-Equal 'Perigon rejects invalid saved unlock times' $true $invalidUnlockRejected
 } finally {
   if (Test-Path -LiteralPath $script:PerigonPath) { Remove-Item -LiteralPath $script:PerigonPath -Force }
 }
