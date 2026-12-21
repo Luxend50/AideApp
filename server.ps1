@@ -1,7 +1,15 @@
-param([switch]$CheckOnly)
+param([switch]$CheckOnly, [int]$Port = 0)
 
 $ErrorActionPreference = 'Stop'
-$script:Port = 8787
+$script:Root = $PSScriptRoot
+[int]$configuredPort = 0
+if ($Port -gt 0) { $configuredPort = $Port }
+elseif ($env:DAYBOOK_PORT -and [int]::TryParse($env:DAYBOOK_PORT, [ref]$configuredPort)) { }
+if ($configuredPort -lt 1 -or $configuredPort -gt 65535) {
+  if ($configuredPort -ne 0) { throw 'The port must be between 1 and 65535.' }
+  $configuredPort = 8787
+}
+$script:Port = $configuredPort
 $script:BaseUrl = "http://localhost:$($script:Port)"
 $script:GoogleRedirect = ''
 $script:GoogleCallbackPort = 0
@@ -9,21 +17,29 @@ $script:MicrosoftRedirect = "$($script:BaseUrl)/"
 $script:TokenPath = Join-Path $env:LOCALAPPDATA 'PersonalAide\tokens.bin'
 $script:ClientIdPath = Join-Path $env:LOCALAPPDATA 'PersonalAide\client-ids.json'
 $script:GoogleClientSecretPath = Join-Path $env:LOCALAPPDATA 'PersonalAide\google-client-secret.bin'
-$script:ClientIds = @{
+# State below is shared with request-handling runspaces, so every mutable value is a synchronized table.
+$script:ClientIds = [hashtable]::Synchronized(@{
   google = [string]$env:GOOGLE_CLIENT_ID
   microsoft = [string]$env:MICROSOFT_CLIENT_ID
-}
-$script:GoogleClientSecret = ''
-$script:TokenStore = @{}
-$script:AuthTransactions = @{}
-$script:BriefingCache = @{}
+  googleSecret = ''
+})
+$script:TokenStore = [hashtable]::Synchronized(@{})
+$script:AuthTransactions = [hashtable]::Synchronized(@{})
+$script:BriefingCache = [hashtable]::Synchronized(@{})
+$script:ApiCache = [hashtable]::Synchronized(@{})
+$script:Locks = @{ Token = New-Object object }
+$script:Http = $null
 $script:Listener = $null
 $script:GoogleCallbackListener = $null
 
 if ($CheckOnly) { return }
 
 Add-Type -AssemblyName System.Security
+Add-Type -AssemblyName System.Net.Http
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::DefaultConnectionLimit = 32
+$script:Http = New-Object System.Net.Http.HttpClient
+$script:Http.Timeout = [TimeSpan]::FromSeconds(30)
 
 function ConvertTo-Base64Url {
   param([byte[]]$Bytes)
@@ -65,6 +81,76 @@ function Start-GoogleCallbackListener {
   throw $lastError
 }
 
+function Write-FileAtomic {
+  param([string]$Path, [byte[]]$Bytes)
+  $temp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+  try {
+    [IO.File]::WriteAllBytes($temp, $Bytes)
+    if (Test-Path -LiteralPath $Path) {
+      [IO.File]::Replace($temp, $Path, [NullString]::Value)
+    } else {
+      [IO.File]::Move($temp, $Path)
+    }
+  } finally {
+    if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+  }
+}
+
+function Get-HttpStatusForError {
+  param([string]$Message)
+  if ($Message -eq 'not_connected' -or $Message -eq 'reauthorization_required') { return 401 }
+  if ($Message -like '*not configured*') { return 503 }
+  if ($Message -like '*(429)*' -or $Message -like '*HTTP 429*' -or $Message -like '*Too Many Requests*') { return 429 }
+  return 502
+}
+
+function ConvertFrom-RssFeed {
+  param([string]$Content, [string]$Topic, [string]$Source, [int]$Max = 10)
+  [xml]$feed = $Content
+  $articles = @()
+  foreach ($item in @($feed.SelectNodes('/rss/channel/item') | Select-Object -First $Max)) {
+    $titleNode = $item.SelectSingleNode('title')
+    $linkNode = $item.SelectSingleNode('link')
+    $dateNode = $item.SelectSingleNode('pubDate')
+    $descriptionNode = $item.SelectSingleNode('description')
+    if (-not $titleNode -or -not $linkNode) { continue }
+    $summary = ''
+    if ($descriptionNode) {
+      $summary = [Net.WebUtility]::HtmlDecode([string]$descriptionNode.InnerText)
+      $summary = [regex]::Replace($summary, '<[^>]*>', ' ')
+      $summary = [regex]::Replace($summary, '\s+', ' ').Trim()
+    }
+    $articles += [pscustomobject]@{
+      title = [string]$titleNode.InnerText
+      url = [string]$linkNode.InnerText
+      source = $Source
+      published = if ($dateNode) { [string]$dateNode.InnerText } else { '' }
+      summary = $summary
+      topic = $Topic
+    }
+  }
+  return $articles
+}
+
+function Get-CachedValue {
+  param([string]$Key, [int]$TtlMinutes, [scriptblock]$Producer)
+  $entry = $script:ApiCache[$Key]
+  if ($entry -and $entry.Expires -gt [DateTime]::UtcNow) { return $entry.Value }
+  $value = & $Producer
+  if ($script:ApiCache.Count -gt 300) { $script:ApiCache.Clear() }
+  $script:ApiCache[$Key] = @{ Value = $value; Expires = [DateTime]::UtcNow.AddMinutes($TtlMinutes) }
+  return $value
+}
+
+function Remove-ExpiredAuthTransactions {
+  $now = [DateTime]::UtcNow
+  foreach ($key in @($script:AuthTransactions.Keys)) {
+    if (($now - $script:AuthTransactions[$key].Created).TotalMinutes -gt 10) {
+      $script:AuthTransactions.Remove($key)
+    }
+  }
+}
+
 function Load-TokenStore {
   if (-not (Test-Path -LiteralPath $script:TokenPath)) { return }
   $encrypted = [IO.File]::ReadAllBytes($script:TokenPath)
@@ -81,6 +167,11 @@ function Load-TokenStore {
 }
 
 function Save-TokenStore {
+  [Threading.Monitor]::Enter($script:Locks.Token)
+  try { Save-TokenStoreCore } finally { [Threading.Monitor]::Exit($script:Locks.Token) }
+}
+
+function Save-TokenStoreCore {
   $directory = Split-Path -Parent $script:TokenPath
   if (-not (Test-Path -LiteralPath $directory)) {
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
@@ -93,7 +184,7 @@ function Save-TokenStore {
     $entropy,
     [Security.Cryptography.DataProtectionScope]::CurrentUser
   )
-  [IO.File]::WriteAllBytes($script:TokenPath, $encrypted)
+  Write-FileAtomic $script:TokenPath $encrypted
 }
 
 function Load-ClientIds {
@@ -113,15 +204,15 @@ function Save-ClientIds {
     microsoftClientId = $script:ClientIds.microsoft
   }
   $json = ConvertTo-Json -InputObject $stored -Compress
-  [IO.File]::WriteAllText($script:ClientIdPath, $json)
+  Write-FileAtomic $script:ClientIdPath ([Text.Encoding]::UTF8.GetBytes($json))
 }
 
 function Get-LastFourDigits {
   param([string]$Value)
   if ([string]::IsNullOrEmpty($Value)) { return '' }
-  $digits = $Value -replace '\D', ''
-  $start = [Math]::Max(0, $digits.Length - 4)
-  return $digits.Substring($start)
+  $Value = $Value -replace '\.apps\.googleusercontent\.com$', ''
+  $start = [Math]::Max(0, $Value.Length - 4)
+  return $Value.Substring($start)
 }
 
 function Load-GoogleClientSecret {
@@ -133,7 +224,7 @@ function Load-GoogleClientSecret {
     $entropy,
     [Security.Cryptography.DataProtectionScope]::CurrentUser
   )
-  $script:GoogleClientSecret = [Text.Encoding]::UTF8.GetString($bytes)
+  $script:ClientIds.googleSecret = [Text.Encoding]::UTF8.GetString($bytes)
 }
 
 function Save-GoogleClientSecret {
@@ -149,8 +240,8 @@ function Save-GoogleClientSecret {
     $entropy,
     [Security.Cryptography.DataProtectionScope]::CurrentUser
   )
-  [IO.File]::WriteAllBytes($script:GoogleClientSecretPath, $encrypted)
-  $script:GoogleClientSecret = $Secret
+  Write-FileAtomic $script:GoogleClientSecretPath $encrypted
+  $script:ClientIds.googleSecret = $Secret
 }
 
 function Set-GoogleCredentials {
@@ -204,12 +295,12 @@ function Get-ProviderConfig {
     if ([string]::IsNullOrWhiteSpace($script:ClientIds.google)) {
       throw 'Google sign-in is not configured. Enter the Google client ID and secret in Connections & settings.'
     }
-    if ([string]::IsNullOrWhiteSpace($script:GoogleClientSecret)) {
+    if ([string]::IsNullOrWhiteSpace($script:ClientIds.googleSecret)) {
       throw 'Google sign-in is not configured. Enter the Google client ID and secret in Connections & settings.'
     }
     return @{
       ClientId = $script:ClientIds.google
-      ClientSecret = $script:GoogleClientSecret
+      ClientSecret = $script:ClientIds.googleSecret
       AuthUrl = 'https://accounts.google.com/o/oauth2/v2/auth'
       TokenUrl = 'https://oauth2.googleapis.com/token'
       RedirectUri = $script:GoogleRedirect
@@ -234,6 +325,7 @@ function Get-ProviderConfig {
 function Start-ProviderAuthorization {
   param($Context, [string]$Provider)
   $config = Get-ProviderConfig $Provider
+  Remove-ExpiredAuthTransactions
   $state = New-RandomToken 32
   $verifier = New-RandomToken 48
   $sha = [Security.Cryptography.SHA256]::Create()
@@ -347,6 +439,12 @@ function Complete-ProviderAuthorization {
 
 function Get-AccessToken {
   param([string]$Provider)
+  [Threading.Monitor]::Enter($script:Locks.Token)
+  try { return Get-AccessTokenCore $Provider } finally { [Threading.Monitor]::Exit($script:Locks.Token) }
+}
+
+function Get-AccessTokenCore {
+  param([string]$Provider)
   if (-not $script:TokenStore.ContainsKey($Provider)) {
     throw 'not_connected'
   }
@@ -424,16 +522,48 @@ function Invoke-GmailApiRequest {
   }
 }
 
+function Get-GmailMessageDetails {
+  param([string[]]$Ids, [string]$AccessToken)
+  $tasks = @()
+  foreach ($id in $Ids) {
+    $uri = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/' + (Encode-QueryValue $id) + '?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date'
+    $request = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $uri)
+    $request.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $AccessToken)
+    $tasks += $script:Http.SendAsync($request)
+  }
+  try { [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]$tasks) } catch { }
+  $details = @()
+  $firstFailure = ''
+  foreach ($task in $tasks) {
+    if ($task.IsFaulted -or $task.IsCanceled) {
+      if (-not $firstFailure) { $firstFailure = 'Gmail API request failed: the service did not respond.' }
+      continue
+    }
+    $response = $task.Result
+    try {
+      if ($response.IsSuccessStatusCode) {
+        $details += ($response.Content.ReadAsStringAsync().Result | ConvertFrom-Json)
+      } elseif (-not $firstFailure) {
+        $firstFailure = "Gmail API request failed (HTTP $([int]$response.StatusCode))."
+      }
+    } finally { $response.Dispose() }
+  }
+  if ($Ids.Count -gt 0 -and $details.Count -eq 0) { throw $firstFailure }
+  return $details
+}
+
 function Get-MailMessages {
-  param([string]$Provider)
+  param([string]$Provider, [int]$Limit = 10)
+  if ($Limit -lt 1) { $Limit = 10 }
+  if ($Limit -gt 30) { $Limit = 30 }
   $accessToken = Get-AccessToken $Provider
   $headers = @{ Authorization = "Bearer $accessToken" }
   if ($Provider -eq 'google') {
-    $list = Invoke-GmailApiRequest 'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&labelIds=INBOX' $headers
+    $list = Invoke-GmailApiRequest "https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=$Limit&labelIds=INBOX" $headers
     $messages = @()
-    foreach ($item in $list.messages) {
-      $uri = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/' + (Encode-QueryValue $item.id) + '?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date'
-      $detail = Invoke-GmailApiRequest $uri $headers
+    $ids = @($list.messages | ForEach-Object { [string]$_.id })
+    if ($ids.Count -eq 0) { return $messages }
+    foreach ($detail in (Get-GmailMessageDetails $ids $accessToken)) {
       $from = ''
       $subject = '(no subject)'
       $date = ''
@@ -455,7 +585,7 @@ function Get-MailMessages {
     }
     return $messages
   }
-  $uri = 'https://graph.microsoft.com/v1.0/me/messages?$top=10&$select=id,subject,from,receivedDateTime,bodyPreview,isRead,webLink&$orderby=receivedDateTime%20desc'
+  $uri = "https://graph.microsoft.com/v1.0/me/messages?`$top=$Limit&`$select=id,subject,from,receivedDateTime,bodyPreview,isRead,webLink&`$orderby=receivedDateTime%20desc"
   $result = Invoke-RestMethod -Method Get -Uri $uri -Headers $headers -TimeoutSec 30
   $messages = @()
   foreach ($item in $result.value) {
@@ -478,6 +608,63 @@ function Get-MailMessages {
   return $messages
 }
 
+function Get-UnreadCount {
+  param([string]$Provider)
+  $accessToken = Get-AccessToken $Provider
+  $headers = @{ Authorization = "Bearer $accessToken" }
+  if ($Provider -eq 'google') {
+    $result = Invoke-GmailApiRequest 'https://gmail.googleapis.com/gmail/v1/users/me/labels/INBOX' $headers
+    $value = $result.messagesUnread
+  } else {
+    $result = Invoke-RestMethod -Method Get -Uri 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox?$select=unreadItemCount' -Headers $headers -TimeoutSec 30
+    $value = $result.unreadItemCount
+  }
+  $count = 0
+  if ($null -eq $value -or -not [int]::TryParse([string]$value, [ref]$count) -or $count -lt 0) {
+    throw 'The provider did not return a valid unread count.'
+  }
+  return $count
+}
+
+function Get-UnreadMessageIds {
+  param([string]$Provider)
+  $headers = @{ Authorization = "Bearer $(Get-AccessToken $Provider)" }
+  $ids = New-Object 'System.Collections.Generic.List[string]'
+  $seenPages = New-Object 'System.Collections.Generic.HashSet[string]'
+  if ($Provider -eq 'google') {
+    $token = ''
+    do {
+      $uri = 'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=500&labelIds=INBOX&labelIds=UNREAD'
+      if ($token) { $uri += '&pageToken=' + (Encode-QueryValue $token) }
+      if (-not $seenPages.Add($uri)) { throw 'Repeated Gmail pagination token.' }
+      $page = Invoke-GmailApiRequest $uri $headers
+      foreach ($message in @($page.messages)) {
+        if ($null -eq $message) { continue }
+        if (-not $message.id) { throw 'Gmail returned an unread message without an ID.' }
+        $ids.Add([string]$message.id)
+      }
+      $token = [string]$page.nextPageToken
+    } while ($token)
+  } else {
+    $uri = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$filter=isRead%20eq%20false&$select=id&$top=100'
+    while ($uri) {
+      $next = [Uri]$uri
+      if ($next.Scheme -ne 'https' -or $next.Host -ne 'graph.microsoft.com' -or -not $next.IsDefaultPort -or $next.UserInfo) {
+        throw 'Invalid Microsoft Graph pagination link.'
+      }
+      if (-not $seenPages.Add($uri)) { throw 'Repeated Microsoft Graph pagination link.' }
+      $page = Invoke-RestMethod -Method Get -Uri $uri -Headers $headers -TimeoutSec 30
+      if ($null -eq $page.value) { throw 'Microsoft Graph returned an invalid unread message list.' }
+      foreach ($message in @($page.value)) {
+        if (-not $message.id) { throw 'Microsoft Graph returned an unread message without an ID.' }
+        $ids.Add([string]$message.id)
+      }
+      $uri = [string]$page.'@odata.nextLink'
+    }
+  }
+  return $ids.ToArray()
+}
+
 function Get-Briefing {
   param([string]$Topic)
   $feeds = @{
@@ -492,29 +679,7 @@ function Get-Briefing {
   }
   $feedConfig = $feeds[$Topic]
   $response = Invoke-WebRequest -Method Get -Uri $feedConfig.Url -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
-  [xml]$feed = $response.Content
-  $articles = @()
-  foreach ($item in @($feed.SelectNodes('/rss/channel/item') | Select-Object -First 10)) {
-    $titleNode = $item.SelectSingleNode('title')
-    $linkNode = $item.SelectSingleNode('link')
-    $dateNode = $item.SelectSingleNode('pubDate')
-    $descriptionNode = $item.SelectSingleNode('description')
-    if (-not $titleNode -or -not $linkNode) { continue }
-    $summary = ''
-    if ($descriptionNode) {
-      $summary = [Net.WebUtility]::HtmlDecode([string]$descriptionNode.InnerText)
-      $summary = [regex]::Replace($summary, '<[^>]*>', ' ')
-      $summary = [regex]::Replace($summary, '\s+', ' ').Trim()
-    }
-    $articles += [pscustomobject]@{
-      title = [string]$titleNode.InnerText
-      url = [string]$linkNode.InnerText
-      source = $feedConfig.Source
-      published = if ($dateNode) { [string]$dateNode.InnerText } else { '' }
-      summary = $summary
-      topic = $Topic
-    }
-  }
+  $articles = @(ConvertFrom-RssFeed -Content $response.Content -Topic $Topic -Source $feedConfig.Source)
   $script:BriefingCache[$Topic] = @{
     Articles = $articles
     Expires = [DateTime]::UtcNow.AddMinutes(10)
@@ -522,9 +687,62 @@ function Get-Briefing {
   return $articles
 }
 
-function Get-AmmanWeather {
-  $uri = 'https://api.open-meteo.com/v1/forecast?latitude=31.9539&longitude=35.9106&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=Asia%2FAmman&forecast_days=3'
-  return Invoke-RestMethod -Method Get -Uri $uri -TimeoutSec 30
+function ConvertTo-Coordinate {
+  param([string]$Text, [double]$Min, [double]$Max)
+  $value = 0.0
+  if (-not [double]::TryParse($Text, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$value)) { return $null }
+  if ([double]::IsNaN($value) -or $value -lt $Min -or $value -gt $Max) { return $null }
+  return [math]::Round($value, 3)
+}
+
+function Get-Weather {
+  param([double]$Latitude = 31.9539, [double]$Longitude = 35.9106)
+  $inv = [Globalization.CultureInfo]::InvariantCulture
+  $lat = $Latitude.ToString($inv)
+  $lon = $Longitude.ToString($inv)
+  return Get-CachedValue "weather:$lat,$lon" 10 {
+    $uri = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=3"
+    Invoke-RestMethod -Method Get -Uri $uri -TimeoutSec 30
+  }
+}
+
+function Search-Locations {
+  param([string]$Query)
+  $q = $Query.Trim()
+  if ($q.Length -lt 2 -or $q.Length -gt 80) { throw 'Enter between 2 and 80 characters to search for a place.' }
+  return Get-CachedValue "geo:$($q.ToLowerInvariant())" 1440 {
+    $uri = 'https://geocoding-api.open-meteo.com/v1/search?count=5&language=en&format=json&name=' + (Encode-QueryValue $q)
+    $result = Invoke-RestMethod -Method Get -Uri $uri -TimeoutSec 30
+    @($result.results | ForEach-Object {
+      [pscustomobject]@{
+        name = [string]$_.name
+        region = [string]$_.admin1
+        country = [string]$_.country
+        latitude = [double]$_.latitude
+        longitude = [double]$_.longitude
+      }
+    })
+  }
+}
+
+function Search-Jobs {
+  param([string]$Query)
+  $q = $Query.Trim()
+  if ($q.Length -lt 2 -or $q.Length -gt 100) { throw 'Enter between 2 and 100 characters of keywords.' }
+  return Get-CachedValue "jobs:$($q.ToLowerInvariant())" 60 {
+    $uri = 'https://remotive.com/api/remote-jobs?limit=15&search=' + (Encode-QueryValue $q)
+    $result = Invoke-RestMethod -Method Get -Uri $uri -TimeoutSec 30 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
+    @($result.jobs | Where-Object { ([string]$_.url).StartsWith('https://') } | ForEach-Object {
+      [pscustomobject]@{
+        title = [string]$_.title
+        company = [string]$_.company_name
+        url = [string]$_.url
+        published = [string]$_.publication_date
+        location = [string]$_.candidate_required_location
+        category = [string]$_.category
+      }
+    })
+  }
 }
 
 function Write-JsonResponse {
@@ -549,17 +767,11 @@ function Write-TextResponse {
 
 function Send-RouteError {
   param($Context, [string]$Message)
-  $code = 502
+  $code = Get-HttpStatusForError $Message
   if ($Message -eq 'not_connected') {
-    $code = 401
     $Message = 'Connect this mailbox in Settings first.'
   } elseif ($Message -eq 'reauthorization_required') {
-    $code = 401
     $Message = 'The mailbox authorization expired. Reconnect it in Settings.'
-  } elseif ($Message -like '*not configured*') {
-    $code = 503
-  } elseif ($Message -like '*(429)*' -or $Message -like '*Too Many Requests*') {
-    $code = 429
   }
   Write-JsonResponse $Context $code @{ error = $Message }
 }
@@ -572,11 +784,14 @@ function Get-StaticFile {
     '/styles.css' = @{ File = 'styles.css'; Type = 'text/css; charset=utf-8' }
     '/app.js' = @{ File = 'app.js'; Type = 'text/javascript; charset=utf-8' }
   }
-  if (-not $files.ContainsKey($Path)) {
+  if ($Path -match '^/js/([a-z0-9-]+)\.js$') {
+    $files[$Path] = @{ File = "js\$($Matches[1]).js"; Type = 'text/javascript; charset=utf-8' }
+  }
+  if (-not $files.ContainsKey($Path) -or -not (Test-Path -LiteralPath (Join-Path $script:Root $files[$Path].File))) {
     Write-TextResponse $Context 404 'text/plain; charset=utf-8' 'Not found'
     return
   }
-  $filePath = Join-Path $PSScriptRoot $files[$Path].File
+  $filePath = Join-Path $script:Root $files[$Path].File
   $bytes = [IO.File]::ReadAllBytes($filePath)
   $Context.Response.StatusCode = 200
   $Context.Response.ContentType = $files[$Path].Type
@@ -680,7 +895,7 @@ function Invoke-Request {
       googleConnected = $script:TokenStore.ContainsKey('google')
       microsoftConnected = $script:TokenStore.ContainsKey('microsoft')
       googleConfigured = -not [string]::IsNullOrWhiteSpace($script:ClientIds.google)
-      googleClientSecretConfigured = -not [string]::IsNullOrWhiteSpace($script:GoogleClientSecret)
+      googleClientSecretConfigured = -not [string]::IsNullOrWhiteSpace($script:ClientIds.googleSecret)
       microsoftConfigured = -not [string]::IsNullOrWhiteSpace($script:ClientIds.microsoft)
       googleClientIdSuffix = Get-LastFourDigits $script:ClientIds.google
       microsoftClientIdSuffix = Get-LastFourDigits $script:ClientIds.microsoft
@@ -695,8 +910,19 @@ function Invoke-Request {
       return
     }
     try {
-      $messages = Get-MailMessages $provider
-      Write-JsonResponse $Context 200 @{ messages = @($messages); provider = $provider }
+      $limit = 10
+      $limitText = [string]$request.QueryString['limit']
+      if ($limitText -and -not [int]::TryParse($limitText, [ref]$limit)) { $limit = 10 }
+      $messages = Get-MailMessages $provider $limit
+      $unreadIds = $null
+      $unreadCountError = $null
+      try {
+        $unreadIds = @(Get-UnreadMessageIds $provider)
+      } catch {
+        Write-Warning "Could not retrieve $provider unread count: $($_.Exception.Message)"
+        $unreadCountError = 'Unread count unavailable. Refresh to try again.'
+      }
+      Write-JsonResponse $Context 200 @{ messages = @($messages); unreadIds = $unreadIds; unreadCountError = $unreadCountError; provider = $provider; limit = [math]::Min([math]::Max($limit, 1), 30) }
     } catch { Send-RouteError $Context $_.Exception.Message }
     return
   }
@@ -712,9 +938,39 @@ function Invoke-Request {
   }
   if ($path -eq '/api/weather') {
     try {
-      $weather = Get-AmmanWeather
+      $latText = [string]$request.QueryString['lat']
+      $lonText = [string]$request.QueryString['lon']
+      if ($latText -or $lonText) {
+        $lat = ConvertTo-Coordinate $latText -90 90
+        $lon = ConvertTo-Coordinate $lonText -180 180
+        if ($null -eq $lat -or $null -eq $lon) {
+          Write-JsonResponse $Context 400 @{ error = 'Latitude or longitude is not valid.' }
+          return
+        }
+        $weather = Get-Weather $lat $lon
+      } else {
+        $weather = Get-Weather
+      }
       Write-JsonResponse $Context 200 @{ weather = $weather; source = 'Open-Meteo' }
     } catch { Send-RouteError $Context $_.Exception.Message }
+    return
+  }
+  if ($path -eq '/api/geocode') {
+    try {
+      Write-JsonResponse $Context 200 @{ results = @(Search-Locations ([string]$request.QueryString['q'])); source = 'Open-Meteo' }
+    } catch {
+      if ($_.Exception.Message -like 'Enter between*') { Write-JsonResponse $Context 400 @{ error = $_.Exception.Message } }
+      else { Send-RouteError $Context $_.Exception.Message }
+    }
+    return
+  }
+  if ($path -eq '/api/jobs') {
+    try {
+      Write-JsonResponse $Context 200 @{ jobs = @(Search-Jobs ([string]$request.QueryString['q'])); source = 'Remotive' }
+    } catch {
+      if ($_.Exception.Message -like 'Enter between*') { Write-JsonResponse $Context 400 @{ error = $_.Exception.Message } }
+      else { Send-RouteError $Context $_.Exception.Message }
+    }
     return
   }
   Get-StaticFile $Context $path
@@ -725,18 +981,58 @@ function Process-HttpContext {
   try {
     Invoke-Request $Context
   } catch {
-    if ($Context.Response.OutputStream.CanWrite) {
-      Send-RouteError $Context $_.Exception.Message
-    }
+    try {
+      if ($Context.Response.OutputStream.CanWrite) {
+        Send-RouteError $Context $_.Exception.Message
+      }
+    } catch { }
   } finally {
-    $Context.Response.Close()
+    try { $Context.Response.Close() } catch { }
+  }
+}
+
+function Start-RequestPool {
+  $state = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+  $names = 'Root', 'Port', 'BaseUrl', 'GoogleRedirect', 'GoogleCallbackPort', 'MicrosoftRedirect', 'TokenPath', 'ClientIdPath', 'GoogleClientSecretPath', 'ClientIds', 'TokenStore', 'AuthTransactions', 'BriefingCache', 'ApiCache', 'Locks', 'Http'
+  foreach ($name in $names) {
+    $value = (Get-Variable -Scope Script -Name $name).Value
+    $state.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry($name, $value, '')))
+  }
+  $state.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry('ErrorActionPreference', 'Stop', '')))
+  foreach ($function in (Get-Command -CommandType Function | Where-Object { $_.ScriptBlock.File -eq $PSCommandPath })) {
+    $state.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($function.Name, $function.Definition)))
+  }
+  $pool = [runspacefactory]::CreateRunspacePool(1, 8, $state, $Host)
+  $pool.Open()
+  return $pool
+}
+
+function Start-RequestJob {
+  param($Pool, $Context, [System.Collections.ArrayList]$Jobs)
+  $shell = [powershell]::Create()
+  $shell.RunspacePool = $Pool
+  $shell.AddScript('param($Context) Add-Type -AssemblyName System.Security; Process-HttpContext $Context').AddArgument($Context) | Out-Null
+  $Jobs.Add(@{ Shell = $shell; Handle = $shell.BeginInvoke() }) | Out-Null
+}
+
+function Remove-FinishedJobs {
+  param([System.Collections.ArrayList]$Jobs)
+  for ($i = $Jobs.Count - 1; $i -ge 0; $i--) {
+    if ($Jobs[$i].Handle.IsCompleted) {
+      try { $Jobs[$i].Shell.EndInvoke($Jobs[$i].Handle) | Out-Null } catch { Write-Warning "Request failed: $($_.Exception.Message)" }
+      foreach ($err in $Jobs[$i].Shell.Streams.Error) { Write-Warning "Request error: $err" }
+      $Jobs[$i].Shell.Dispose()
+      $Jobs.RemoveAt($i)
+    }
   }
 }
 
 try {
-  Load-ClientIds
-  Load-GoogleClientSecret
-  Load-TokenStore
+  foreach ($loader in @('Load-ClientIds', 'Load-GoogleClientSecret', 'Load-TokenStore')) {
+    try { & $loader } catch {
+      Write-Warning "$loader failed; continuing without saved data: $($_.Exception.Message)"
+    }
+  }
   Start-GoogleCallbackListener
   $script:Listener = New-Object Net.HttpListener
   $script:Listener.Prefixes.Add("$($script:BaseUrl)/")
@@ -745,23 +1041,29 @@ try {
   Write-Host "Google loopback callback is listening at $($script:GoogleRedirect)"
   Write-Host 'Only this Windows user can decrypt saved mailbox tokens.'
   Write-Host 'Press Ctrl+C to stop.'
-  Start-Process $script:BaseUrl
+  $pool = Start-RequestPool
+  $jobs = New-Object System.Collections.ArrayList
+  if (-not $env:DAYBOOK_NO_BROWSER) { Start-Process $script:BaseUrl }
   $appRequest = $script:Listener.BeginGetContext($null, $null)
+  $googleCallback = $script:GoogleCallbackListener.BeginGetContext($null, $null) = $script:Listener.BeginGetContext($null, $null)
   $googleCallback = $script:GoogleCallbackListener.BeginGetContext($null, $null)
   while ($script:Listener.IsListening) {
     $waitHandles = [System.Threading.WaitHandle[]]@($appRequest.AsyncWaitHandle, $googleCallback.AsyncWaitHandle)
-    $ready = [System.Threading.WaitHandle]::WaitAny($waitHandles)
+    $ready = [System.Threading.WaitHandle]::WaitAny($waitHandles, 2000)
+    Remove-FinishedJobs $jobs
     if ($ready -eq 0) {
       $context = $script:Listener.EndGetContext($appRequest)
-      Process-HttpContext $context
+      Start-RequestJob $pool $context $jobs
       $appRequest = $script:Listener.BeginGetContext($null, $null)
-    } else {
+    } elseif ($ready -eq 1) {
       $context = $script:GoogleCallbackListener.EndGetContext($googleCallback)
-      Process-HttpContext $context
+      Start-RequestJob $pool $context $jobs
       $googleCallback = $script:GoogleCallbackListener.BeginGetContext($null, $null)
     }
   }
 } finally {
+  if ($pool) { $pool.Close() }
+  if ($script:Http) { $script:Http.Dispose() }
   if ($script:Listener -and $script:Listener.IsListening) {
     $script:Listener.Stop()
     $script:Listener.Close()

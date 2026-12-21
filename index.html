@@ -3,11 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#f5f4ef" />
+  <meta name="theme-color" content="#f5f4ef" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#16171a" media="(prefers-color-scheme: dark)" />
+  <meta name="color-scheme" content="light dark" />
   <title>Daybook — Daily Brief</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <div class="app-shell">
     <aside class="sidebar">
       <a class="brand" href="#overview" aria-label="Daybook home"><span class="brand-mark">d</span><span>daybook<span class="brand-period">.</span></span></a>
@@ -26,10 +29,10 @@
       </div>
     </aside>
 
-    <main class="main-area">
+    <main class="main-area" id="main-content" tabindex="-1">
       <header class="topbar">
         <div class="breadcrumbs">Daybook <span>/</span> <strong id="current-breadcrumb">Daily brief</strong></div>
-        <div class="topbar-right"><span class="local-status" id="connection-status"><i></i>Checking local services</span><span class="avatar small">Y</span></div>
+        <div class="topbar-right"><button class="button button-outline theme-toggle" id="theme-toggle" type="button">Dark mode</button><span class="local-status" id="connection-status"><i></i>Checking local services</span><span class="avatar small">Y</span></div>
       </header>
 
       <div class="page-container">
@@ -47,18 +50,18 @@
                   <button class="topic-tab" data-overview-topic="middle-east">Middle East</button>
                   <button class="topic-tab" data-overview-topic="jordan">Jordan</button>
                 </div>
-                <div id="overview-news" class="news-list" aria-live="polite"><p class="loading-note">Loading headlines from GDELT…</p></div>
+                <div id="overview-news" class="news-list" aria-live="polite"><p class="loading-note">Loading headlines…</p></div>
                 <p class="source-note">World and Middle East feeds are from BBC News; the Jordan feed is from Jordan News. Headlines link to their publishers.</p>
               </article>
               <article class="brief-section inbox-brief">
                 <div class="section-heading"><div><p class="eyebrow">YOUR INBOX</p><h2>Recent messages</h2></div><button class="text-button" data-go="inbox">Open inbox <span>→</span></button></div>
-                <div id="overview-emails" class="mail-list"><p class="loading-note">Checking connected mailboxes…</p></div>
+                <div id="overview-emails" class="mail-list" aria-live="polite"><p class="loading-note">Checking connected mailboxes…</p></div>
               </article>
             </section>
             <aside class="day-column">
               <article class="side-section weather-section">
-                <div class="section-heading"><div><p class="eyebrow">AMMAN, JORDAN</p><h2>Weather</h2></div><span class="weather-icon" aria-hidden="true">☀</span></div>
-                <div id="weather-content"><p class="loading-note">Loading local forecast…</p></div>
+                <div class="section-heading"><div><p class="eyebrow" id="weather-eyebrow">AMMAN, JORDAN</p><h2>Weather</h2></div><span class="weather-icon" aria-hidden="true">☀</span></div>
+                                <div id="weather-content" aria-live="polite"><p class="loading-note">Loading local forecast…</p></div>
                 <p class="tiny-note">Forecast by Open-Meteo</p>
               </article>
               <article class="side-section study-section">
@@ -76,13 +79,15 @@
         </section>
 
         <section class="page" id="page-inbox">
-          <div class="page-heading"><div><p class="eyebrow">READ-ONLY MAIL</p><h1>Inbox</h1><p class="lead">Recent messages from the mailbox you choose. Message previews may contain personal information.</p></div><button class="button button-outline" id="refresh-mail">Refresh inbox <span>↻</span></button></div>
-          <div class="provider-tabs" role="group" aria-label="Select mailbox"><button class="provider-tab selected" data-provider-select="google">Gmail</button><button class="provider-tab" data-provider-select="microsoft">Outlook</button></div>
+          <div class="page-heading"><div><p class="eyebrow">READ-ONLY MAIL</p><h1>Inbox</h1><p class="lead">Recent messages from the mailbox you choose. Message previews may contain personal information.</p></div><div class="mail-actions"><button class="button button-outline" id="mark-selected-read" type="button" disabled>Mark selected as read</button><button class="button button-outline" id="mark-all-read" type="button" disabled>Mark all as read here</button><button class="button button-outline" id="refresh-mail">Refresh inbox <span>↻</span></button></div></div>
+                    <p class="mail-updated" id="mail-updated" aria-live="polite"></p>
+                    <div class="provider-tabs" role="group" aria-label="Select mailbox"><button class="provider-tab selected" data-provider-select="google" aria-pressed="true">Gmail <span class="provider-unread" id="google-unread" hidden></span></button><button class="provider-tab" data-provider-select="microsoft" aria-pressed="false">Outlook <span class="provider-unread" id="microsoft-unread" hidden></span></button></div>
           <div class="panel inbox-panel">
-            <div id="mailbox-state" class="connection-callout"></div>
-            <div id="all-emails" class="mail-list full-mail-list"><p class="loading-note">Choose a connected mailbox to load messages.</p></div>
+                      <div id="mailbox-state" class="connection-callout" aria-live="polite"></div>
+                      <div id="all-emails" class="mail-list full-mail-list" aria-live="polite"><p class="loading-note">Choose a connected mailbox to load messages.</p></div>
           </div>
-          <p class="privacy-footnote">Daybook requests read-only access and shows message metadata and short previews. It cannot send, delete, or change mail.</p>
+          <p class="privacy-footnote">Select messages with the checkboxes, then choose Mark selected as read. Read status marked here is stored only in this browser; Gmail and Outlook remain unchanged. Daybook requests read-only access and cannot send, delete, or change mail.</p>
+          <p id="mark-read-status" class="save-status" role="status"></p>
         </section>
 
         <section class="page" id="page-briefing">
@@ -94,15 +99,18 @@
         </section>
 
         <section class="page" id="page-career">
-          <div class="page-heading"><div><p class="eyebrow">PRIVATE CAREER BRIEF</p><h1>Career watch</h1><p class="lead">Capture your experience and future direction in a profile you can edit at any time.</p></div><span class="status-tag">LOCAL ONLY · SEARCH NOT CONNECTED</span></div>
+          <div class="page-heading"><div><p class="eyebrow">PRIVATE CAREER BRIEF</p><h1>Career watch</h1><p class="lead">Capture your experience and future direction in a profile you can edit at any time.</p></div><span class="status-tag">LOCAL NOTES · REMOTIVE JOB SEARCH</span></div>
           <div class="career-layout"><article class="brief-section form-panel"><p class="eyebrow">YOUR PROFILE</p><h2>What should opportunities look like?</h2><p class="muted-copy">For now, enter notes as text. Your CV and goals stay in this browser and are not sent to any service.</p>
             <form id="career-form"><label for="experience">Experience / CV notes</label><textarea id="experience" rows="6" placeholder="Roles, skills, industries, and achievements you want to highlight"></textarea><label for="career-goals">Future plan</label><textarea id="career-goals" rows="5" placeholder="Roles, sectors, locations, and goals you have in mind"></textarea><div class="form-actions"><span id="profile-save-status" class="save-status" aria-live="polite"></span><button class="button button-dark" type="submit">Save on this device</button></div></form>
-          </article><aside class="briefing-aside role-aside"><span class="round-icon lavender">✳</span><p class="eyebrow">ROLE MATCHES</p><h2>Job search is not connected yet</h2><p>No CV is uploaded, no public job source is selected, and there is no scheduled search. This version will not present sample roles as live opportunities.</p><div class="local-note"><strong>Your data stays local</strong><span>Role search will need a separate source and an explicit choice about what profile information can be shared.</span></div></aside></div>
+          </article><aside class="briefing-aside role-aside"><span class="round-icon lavender">✳</span><p class="eyebrow">REMOTE ROLES</p><h2>Find roles</h2><p>Search remote jobs on Remotive. Only the keywords below are sent, through this local app. Your CV and goals are never shared.</p>
+            <form id="job-form" class="job-form"><label for="job-keywords">Keywords</label><input id="job-keywords" type="text" autocomplete="off" placeholder="e.g. product manager" /><div class="form-actions"><span id="job-status" class="save-status" aria-live="polite"></span><button class="button button-dark" type="submit">Find roles</button></div></form>
+            <div id="job-results" class="job-results" aria-live="polite"></div></aside></div>
         </section>
 
         <section class="page" id="page-study">
           <div class="page-heading"><div><p class="eyebrow">ILLINOIS GIES COLLEGE · iMSM</p><h1>Your study space</h1><p class="lead">Plan a manageable week and keep personal study notes close at hand.</p></div><span class="status-tag">SAVED IN THIS BROWSER</span></div>
-          <div class="study-layout"><article class="brief-section study-plan-panel"><div class="section-heading"><div><p class="eyebrow">THIS WEEK</p><h2>Build your study rhythm</h2></div><span class="round-icon lavender">▤</span></div><p class="muted-copy">Starter tasks are examples. Adjust them to your actual course calendar.</p><div class="progress-label"><span>Weekly progress</span><strong id="study-progress-label-page">0 of 3</strong></div><div class="progress-track"><span id="study-progress-bar-page"></span></div><div id="study-page-tasks" class="task-list"></div></article>
+          <div class="study-layout"><article class="brief-section study-plan-panel"><div class="section-heading"><div><p class="eyebrow">THIS WEEK</p><h2>Build your study rhythm</h2></div><span class="round-icon lavender">▤</span></div><p class="muted-copy">Add, edit or remove tasks to match your course calendar. Saved in this browser.</p><div class="progress-label"><span>Weekly progress</span><strong id="study-progress-label-page">0 of 3</strong></div><div class="progress-track"><span id="study-progress-bar-page"></span></div><div id="study-page-tasks" class="task-list"></div>
+            <form id="task-add-form" class="task-add-form"><label for="task-add-input" class="visually-hidden">New task</label><input id="task-add-input" type="text" maxlength="120" placeholder="Add a task" required /><button class="button button-dark" type="submit">Add</button></form></article>
             <article class="brief-section study-notes-panel"><p class="eyebrow">STUDY NOTES</p><h2>Make this space yours</h2><label for="study-notes">What are you working through?</label><textarea id="study-notes" rows="11" placeholder="Capture questions, concepts to revisit, or a note to bring to class."></textarea><div class="form-actions"><span id="notes-save-status" class="save-status" aria-live="polite"></span><button class="button button-dark" id="save-study-notes" type="button">Save notes</button></div><div class="integrity-note"><span>ⓘ</span><p>Use study support to organize and understand course material. Follow your program’s rules for collaboration and academic integrity.</p></div></article></div>
         </section>
 
@@ -118,12 +126,14 @@
               <div id="microsoft-credentials-summary" class="credential-summary" hidden><span id="microsoft-credentials-mask"></span></div><span id="client-id-save-status" class="save-status" aria-live="polite"></span><button class="button button-outline credential-replace" id="replace-microsoft-credentials" type="button" hidden>Replace Outlook client ID</button>
               <form id="client-id-form" class="client-id-form" hidden><label for="microsoft-client-id">Microsoft Application (client) ID</label><input id="microsoft-client-id" name="microsoftClientId" type="text" autocomplete="off" spellcheck="false" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" required /><div class="form-actions"><button class="button button-dark" id="save-client-ids" type="submit">Save Outlook client ID</button><button class="button button-outline" id="cancel-client-id" type="button">Cancel</button></div></form>
             </article>
-            <article class="brief-section privacy-settings"><p class="eyebrow">HOW DATA IS HANDLED</p><h2>Local-first, with explicit account access</h2><p>OAuth tokens are stored in a file protected with Windows DPAPI for your Windows user. Mail requests go directly from this local app to Google or Microsoft. Public news feeds are fetched from BBC News and Jordan News; weather comes from Open-Meteo. Career and study notes stay in this browser.</p><button id="clear-local-data" class="button button-outline danger-button">Clear local profile & study data</button></article></div>
+            <article class="brief-section weather-settings"><p class="eyebrow">WEATHER LOCATION</p><h2>Weather for <span id="location-current">Amman, Jordan</span></h2><form id="location-form" class="client-id-form" autocomplete="off"><label for="location-query">Search for a city</label><input id="location-query" type="text" spellcheck="false" placeholder="e.g. Chicago" /><div class="form-actions"><span id="location-status" class="save-status" aria-live="polite"></span><button class="button button-outline" id="location-reset" type="button">Reset to Amman</button><button class="button button-dark" type="submit">Search</button></div></form><div id="location-results" class="location-results"></div></article>
+            <article class="brief-section data-settings"><p class="eyebrow">YOUR DATA</p><h2>Back up or restore</h2><p>Export notes, study tasks, weather location and job keywords as a JSON file, or import a previous backup (this replaces current values).</p><div class="form-actions"><span id="data-status" class="save-status" aria-live="polite"></span><button class="button button-outline" id="export-data" type="button">Export backup</button><label class="button button-outline file-button" for="import-data">Import backup</label><input id="import-data" type="file" accept="application/json,.json" class="visually-hidden" /></div></article>
+            <article class="brief-section privacy-settings"><p class="eyebrow">HOW DATA IS HANDLED</p><h2>Local-first, with explicit account access</h2><p>OAuth tokens are stored in a file protected with Windows DPAPI for your Windows user. Mail requests go directly from this local app to Google or Microsoft. Public news feeds are fetched from BBC News and Jordan News; weather and place search come from Open-Meteo; role search uses Remotive and sends only your keywords. Career and study notes stay in this browser.</p><button id="clear-local-data" class="button button-outline danger-button">Clear local profile, study & weather data</button></article></div>
           <p class="privacy-footnote">Mailbox tokens are stored in <code>%LOCALAPPDATA%\PersonalAide\tokens.bin</code>. Google’s client secret is stored separately in a DPAPI-protected file. Full client IDs remain on this computer for OAuth; Daybook never sends them back to the browser after saving. Disconnect removes the local mailbox token only; revoke Daybook separately in your Google or Microsoft account’s app permissions to remove the provider authorization.</p>
         </section>
       </div>
     </main>
   </div>
-  <script src="app.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -13,6 +13,21 @@ Daybook is a local personal-aide app with a source-first news brief, read-only G
 
 3. Daybook opens at `http://localhost:8787`. Keep the PowerShell window open while using it; press Ctrl+C to stop the server.
 
+   You can also double-click `start.cmd`. To use another port, run `start.cmd -Port 9000` or set `DAYBOOK_PORT`. Outlook sign-in uses the redirect URI `http://localhost:8787/`, so register the new port in Microsoft Entra if you change it. Set `DAYBOOK_NO_BROWSER=1` to skip opening the browser.
+
+## New features
+
+- Weather location can be changed in Settings (Open-Meteo place search); news and weather refresh every 10 minutes. Mail and unread inbox counts (combined and per mailbox) are fetched once per session unless you press Refresh or load more messages.
+- In the inbox, **Mark all as read here** marks the selected mailbox's currently counted unread messages as read only in this browser. Gmail and Outlook are unchanged. Daybook retrieves unread message identifiers to maintain local counts, which can take longer for large inboxes. Disconnecting a mailbox clears its local read marks.
+- Select unread messages with their checkboxes, then choose **Mark selected as read** to mark only those messages locally.
+- Study tasks can be added, edited and deleted. Settings can export/import notes, tasks, location and job keywords as JSON.
+- Career page searches remote roles on Remotive (only your keywords are sent). Endpoints: `/api/geocode?q=`, `/api/jobs?q=`, `/api/weather?lat=&lon=`, `/api/messages?limit=`.
+- The Dark mode button switches between light and dark and remembers your choice. Before a choice is made, the app follows your system setting.
+
+## Tests
+
+`npm test` (Node 20+) runs client tests; `npm run test:server` runs PowerShell server tests.
+
 ## Connect Gmail or Outlook
 
 Each provider requires an OAuth client for this local app. Google sign-in uses Authorization Code + PKCE and a random `127.0.0.1` loopback callback. Enter the Google client ID and secret once in **Connections & settings**. Daybook stores the secret with Windows DPAPI for your Windows user and sends it only to Google’s token endpoint during authentication and refresh. The full client ID stays in the local app configuration for OAuth; the browser receives only its last four digits.
@@ -38,7 +53,7 @@ Organization policies may require administrator consent.
 ## Data and limitations
 
 - The local PowerShell server listens on localhost. Mail requests go directly to Google or Microsoft. News headlines come from BBC News RSS feeds (World and Middle East) and Jordan News RSS (Jordan). Amman weather comes from Open-Meteo.
-- News feeds are cached locally for 15 minutes. Headlines and short publisher summaries link to the original reports; Daybook does not generate or verify them. Jordan government alerts, legal notices, and official event listings are not integrated yet.
+- News feeds are cached locally for 10 minutes. Headlines and short publisher summaries link to the original reports; Daybook does not generate or verify them. Jordan government alerts, legal notices, and official event listings are not integrated yet.
 - Mail previews are read-only. Daybook does not read or store full message bodies, and it cannot send or modify messages.
 - OAuth tokens are encrypted with Windows DPAPI for the current Windows user and stored at `%LOCALAPPDATA%\PersonalAide\tokens.bin`.
 - Google and Microsoft client IDs are stored locally at `%LOCALAPPDATA%\PersonalAide\client-ids.json`; only the last four digits are returned to the browser. The full IDs are required for OAuth and are not secrets.
