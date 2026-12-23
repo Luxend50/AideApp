@@ -8,7 +8,7 @@ import { createUnreadCounts } from '../js/unread-counts.js';
 import { createLocalMailRead } from '../js/local-mail-read.js';
 import { createStore, normalizeTasks, STARTER_TASKS, DEFAULT_LOCATION, STORAGE_KEYS } from '../js/store.js';
 import { arrangeNewsForDisplay, mergeBriefing, articlesForTopic, NEWS_FEEDS, createBriefingSnapshotLoader, selectBriefing } from '../js/news.js';
-import { jordanToday, monthDays, upcomingEventsForMonth, calendarEventsForMonth } from '../js/events.js';
+import { jordanToday, monthDays, upcomingEventsForMonth, calendarEventsForMonth, loadEventSources } from '../js/events.js';
 import { perigonCategory, groupPerigonLeads, perigonTitle, createPerigonDiscards, createPerigonCalendar } from '../js/perigon.js';
 
 const memoryStorage = () => {
@@ -98,11 +98,62 @@ test('month results include ongoing ranges but exclude expired and other months'
   assert.deepEqual(upcomingEventsForMonth(events, 2027, 0, '2027-01-03').map(event => event.title), ['Future', 'Ongoing']);
 });
 
+test('event sources load concurrently and show results before slower sources finish', async () => {
+  const pending = new Map();
+  const updates = [];
+  const loading = loadEventSources(source => new Promise((resolve, reject) => {
+    pending.set(source, { resolve, reject });
+  }), update => updates.push(update), ['Preferred', 'Fast', 'Unavailable']);
+  assert.equal(pending.size, 3);
+  const fast = { title: 'Piano recital', startDate: '2027-01-10', endDate: '2027-01-10', url: 'https://fast.test/piano', source: 'Fast' };
+  pending.get('Fast').resolve({ events: [fast], unavailable: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(updates.at(-1).completed, 1);
+  assert.deepEqual(updates.at(-1).events, [fast]);
+  pending.get('Unavailable').reject(new Error('offline'));
+  const preferred = { ...fast, url: 'https://preferred.test/piano', source: 'Preferred' };
+  pending.get('Preferred').resolve({ events: [preferred], unavailable: ['some details'] });
+  const result = await loading;
+  assert.deepEqual(result.events, [preferred]);
+  assert.deepEqual(result.unavailable, ['some details', 'Unavailable']);
+  assert.equal(result.successful, 2);
+  assert.equal(result.completed, 3);
+});
+
+test('invalid or failed event sources are reported without losing other results', async () => {
+  const result = await loadEventSources(async source => {
+    if (source === 'Invalid') return { events: [null], unavailable: [] };
+    if (source === 'Failed') throw new Error('offline');
+    return { events: [], unavailable: [] };
+  }, () => {}, ['Invalid', 'Failed', 'Empty']);
+  assert.deepEqual(result.unavailable, ['Invalid', 'Failed']);
+  assert.equal(result.successful, 1);
+  assert.deepEqual(result.events, []);
+});
+
+test('refresh keeps prior source events until their replacement arrives or fails', async () => {
+  const pending = new Map();
+  const oldEvent = { title: 'Saved event', url: 'https://example.test/1', startDate: '2027-01-10', endDate: '2027-01-10' };
+  const previous = new Map([['Slow', { events: [oldEvent], unavailable: [] }]]);
+  const updates = [];
+  const loading = loadEventSources(source => new Promise((resolve, reject) => {
+    pending.set(source, { resolve, reject });
+  }), update => updates.push(update), ['Fast', 'Slow'], previous);
+  pending.get('Fast').resolve({ events: [], unavailable: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(updates.at(-1).events, [oldEvent]);
+  pending.get('Slow').reject(new Error('offline'));
+  const result = await loading;
+  assert.deepEqual(result.events, [oldEvent]);
+  assert.deepEqual(result.unavailable, ['Slow']);
+  assert.equal(result.sourceResults.get('Slow'), previous.get('Slow'));
+});
+
 test('only successfully loaded images can occupy featured news positions', () => {
   const entries = [false, true, false, true, true, true].map(imageLoaded => ({ imageLoaded }));
   assert.deepEqual(arrangeNewsForDisplay(entries), {
     featured: [entries[1], entries[3], entries[4]],
-    remaining: [entries[0], entries[2], entries[5]]
+    remaining: [entries[5], entries[0], entries[2]]
   });
   entries[3].imageLoaded = false;
   assert.deepEqual(arrangeNewsForDisplay(entries).featured, [entries[1], entries[4], entries[5]]);
@@ -114,6 +165,16 @@ test('only successfully loaded images can occupy featured news positions', () =>
   });
   entries[1].imageLoaded = false;
   assert.deepEqual(arrangeNewsForDisplay(entries), { featured: [], remaining: entries });
+});
+
+test('more stories place loaded images first while preserving order within each group', () => {
+  const entries = [true, false, true, true, false, true, true, false].map(imageLoaded => ({ imageLoaded }));
+  assert.deepEqual(arrangeNewsForDisplay(entries), {
+    featured: [entries[0], entries[2], entries[3]],
+    remaining: [entries[5], entries[6], entries[1], entries[4], entries[7]]
+  });
+  entries[5].imageLoaded = false;
+  assert.deepEqual(arrangeNewsForDisplay(entries).remaining, [entries[6], entries[1], entries[4], entries[5], entries[7]]);
 });
 
 test('personal brief balances topics, deduplicates and fills gaps', () => {
@@ -136,12 +197,81 @@ test('brief favors less represented sources without losing topic balance', () =>
   assert.deepEqual(mergeBriefing([groups[0]], 2).map(item => item.source), ['France 24', 'Al Jazeera']);
 });
 
+test('brief removes close headlines across sources but keeps distinct related stories', () => {
+  const first = { title: 'Jordan signs renewable energy agreement with France', url: 'https://a.test/1', source: 'A' };
+  const duplicate = { title: 'France and Jordan sign renewable energy agreement', url: 'https://b.test/1', source: 'B' };
+  const distinct = { title: 'Jordan signs trade agreement with France', url: 'https://b.test/2', source: 'B' };
+  const exact = { title: '  JORDAN signs renewable energy agreement with France ', url: 'https://c.test/1', source: 'C' };
+  assert.deepEqual(mergeBriefing([[first, duplicate, distinct, exact]], 3), [first, distinct]);
+});
+
+test('brief filters differently worded reports of the same meeting', () => {
+  const bbc = {
+    title: 'No immediate plan for further military action in Iran, says Trump after Eisenkot meeting',
+    url: 'https://bbc.test/1', source: 'BBC News'
+  };
+  const france = {
+    title: "Trump has 'no immediate plan' for new strikes on Iran after meeting Eisenkot",
+    url: 'https://france.test/1', source: 'France 24'
+  };
+  assert.deepEqual(mergeBriefing([[bbc], [france]]), [bbc]);
+  assert.deepEqual(mergeBriefing([[france], [bbc]]), [france]);
+  assert.deepEqual(mergeBriefing([[france]], 15, [bbc]), []);
+});
+
+test('similar headlines about different named places remain separate', () => {
+  const iran = { title: "Trump has 'no immediate plan' for new strikes on Iran after meeting Eisenkot", url: 'https://a.test/1' };
+  const gaza = { title: "Trump has 'no immediate plan' for new strikes on Gaza after meeting Eisenkot", url: 'https://b.test/1' };
+  assert.deepEqual(mergeBriefing([[iran, gaza]]), [iran, gaza]);
+});
+
+test('similarity keeps headlines with different numbers or opposing claims', () => {
+  const article = (title, id) => ({ title, url: `https://example.test/${id}` });
+  const headlines = [
+    article('Jordan signs 2026 renewable energy agreement with France', 1),
+    article('Jordan signs 2027 renewable energy agreement with France', 2),
+    article('Jordan approves new water agreement with Syria', 3),
+    article('Jordan rejects new water agreement with Syria', 4)
+  ];
+  assert.deepEqual(mergeBriefing([headlines]), headlines);
+});
+
+test('similarity handles Arabic headlines without hiding short unrelated headlines', () => {
+  const first = { title: 'الأردن يوقع اتفاقية تعاون في الطاقة مع فرنسا', url: 'https://a.test/1' };
+  const duplicate = { title: 'فرنسا: الأردن يوقع اتفاقية تعاون الطاقة', url: 'https://b.test/1' };
+  const short = { title: 'الأردن وفرنسا', url: 'https://c.test/1' };
+  assert.deepEqual(mergeBriefing([[first, duplicate, short]]), [first, short]);
+});
+
 test('topic filters include relevant headlines and reject unrelated ones', () => {
   const feed = NEWS_FEEDS.find(item => item.id === 'aljazeera');
   const articles = [{ title: 'Iran talks', summary: '' }, { title: 'A sporting event', summary: '' }];
   assert.deepEqual(articlesForTopic(feed, articles, 'iran'), [articles[0]]);
   assert.deepEqual(articlesForTopic(feed, articles, 'world'), articles);
   assert.deepEqual(articlesForTopic(feed, articles, 'explore'), []);
+});
+
+test('Roya Jordan headlines are available in the Jordan topic', () => {
+  const feed = NEWS_FEEDS.find(item => item.id === 'roya-jordan');
+  const articles = [{ title: 'Jordan update', url: 'https://en.royanews.tv/news/123' }];
+  assert.deepEqual(articlesForTopic(feed, articles, 'jordan'), articles);
+  assert.deepEqual(articlesForTopic(feed, articles, 'world'), []);
+});
+
+test('new news sources are available in the intended topics', () => {
+  for (const id of ['jordan-times', 'al-ghad', '7iber', 'petra']) {
+    const feed = NEWS_FEEDS.find(item => item.id === id);
+    assert.equal(articlesForTopic(feed, [{ title: 'Local story' }], 'jordan').length, 1, id);
+    assert.equal(articlesForTopic(feed, [{ title: 'Local story' }], 'world').length, 0, id);
+  }
+  for (const id of ['bbc-world', 'reuters', 'ft-world']) {
+    const feed = NEWS_FEEDS.find(item => item.id === id);
+    assert.equal(articlesForTopic(feed, [{ title: 'Jordan update' }], 'jordan').length, 1, id);
+    assert.equal(articlesForTopic(feed, [{ title: 'Unrelated story' }], 'jordan').length, 0, id);
+  }
+  for (const id of ['bbc-business', 'ft-business']) {
+    assert.equal(articlesForTopic(NEWS_FEEDS.find(item => item.id === id), [{ title: 'Markets' }], 'explore').length, 1, id);
+  }
 });
 
 test('topic tabs exclude For you headlines before filling the result limit', () => {
@@ -154,6 +284,15 @@ test('topic tabs exclude For you headlines before filling the result limit', () 
   const result = selectBriefing(snapshot, 'iran');
   assert.deepEqual(result.articles, other.slice(0, 15));
   assert.deepEqual(selectBriefing(snapshot, 'for-you').articles, [selected]);
+});
+
+test('topic tabs filter similar For you stories before filling the limit', () => {
+  const selected = { title: 'Jordan signs renewable energy agreement with France', url: 'https://a.test/1' };
+  const duplicate = { title: 'France and Jordan sign renewable energy agreement', url: 'https://b.test/1' };
+  const others = Array.from({ length: 16 }, (_, i) => ({ title: `Other ${i}`, url: `https://example.test/${i}` }));
+  const feed = { id: 'test', label: 'Test', topics: { jordan: null } };
+  const snapshot = { feeds: [feed], results: [{ status: 'fulfilled', value: { articles: [duplicate, ...others] } }], forYou: [selected] };
+  assert.deepEqual(selectBriefing(snapshot, 'jordan').articles, others.slice(0, 15));
 });
 
 test('both views share a snapshot and failed refresh preserves the selection', async () => {
@@ -177,6 +316,22 @@ test('both views share a snapshot and failed refresh preserves the selection', a
   const updated = await loader.refresh();
   assert.notEqual(updated, snapshot);
   assert.equal(selectBriefing(updated, 'for-you').articles[0].title, 'Story 3');
+});
+
+test('news feed requests leave browser connections available to other views', async () => {
+  const feeds = Array.from({ length: 6 }, (_, index) => ({ id: String(index), label: String(index), topics: { world: null } }));
+  const pending = new Map();
+  const loader = createBriefingSnapshotLoader(id => new Promise(resolve => pending.set(id, resolve)), feeds);
+  const result = loader.get();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.size, 4);
+  pending.get('0')({ articles: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.size, 5);
+  for (const resolve of pending.values()) resolve({ articles: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  pending.get('5')({ articles: [] });
+  assert.equal((await result).results.length, feeds.length);
 });
 
 test('requestJson returns data and maps failures to ApiError with status', async () => {

@@ -1,3 +1,56 @@
+export const EVENT_SOURCES = [
+  'eTathkara', 'Platinumlist', 'Wherepicks Amman', 'Wherepicks Jordan', 'Wherepicks concerts',
+  'Plan Jordan', 'Jo Vibe', 'Jordan Football Association', 'Tzkrti', 'Eventbrite', 'BOOK@'
+];
+
+export async function loadEventSources(requestSource, onUpdate, sources = EVENT_SOURCES, previousSources = new Map()) {
+  const results = Array.from({ length: sources.length });
+  function snapshot() {
+    const events = [];
+    const sourceResults = new Map();
+    const unavailable = new Set();
+    const urls = new Set();
+    const titles = new Set();
+    let completed = 0;
+    let successful = 0;
+    results.forEach((result, index) => {
+      if (result) {
+        completed++;
+        if (result.failed) unavailable.add(sources[index]);
+        else successful++;
+      }
+      const value = result && !result.failed ? result.value : previousSources.get(sources[index]);
+      if (!value) return;
+      sourceResults.set(sources[index], value);
+      value.unavailable.forEach(name => unavailable.add(name));
+      value.events.forEach(event => {
+        const titleKey = (event.title || '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase() + '|' + event.startDate;
+        if (urls.has(event.url) || titles.has(titleKey)) return;
+        urls.add(event.url);
+        titles.add(titleKey);
+        events.push(event);
+      });
+    });
+    return { events, sourceResults, unavailable: [...unavailable], completed, successful, total: sources.length };
+  }
+  await Promise.all(sources.map(async (source, index) => {
+    try {
+      const value = await requestSource(source);
+      if (!value || !Array.isArray(value.events) || !Array.isArray(value.unavailable)
+        || value.unavailable.some(name => typeof name !== 'string')
+        || value.events.some(event => !event || ['title', 'url', 'startDate', 'endDate']
+          .some(field => typeof event[field] !== 'string' || !event[field]))) {
+        throw new Error('Invalid event source response.');
+      }
+      results[index] = { value };
+    } catch (error) {
+      results[index] = { failed: true };
+    }
+    onUpdate(snapshot());
+  }));
+  return snapshot();
+}
+
 export function jordanToday(now = new Date()) {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Amman', year: 'numeric', month: '2-digit', day: '2-digit'

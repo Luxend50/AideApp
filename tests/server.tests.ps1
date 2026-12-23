@@ -1,10 +1,14 @@
 $ErrorActionPreference = 'Stop'
 $serverPath = Join-Path $PSScriptRoot '..\server.ps1'
 $ast = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $serverPath), [ref]$null, [ref]$null)
-$wanted = 'Get-LastFourDigits', 'Get-HttpStatusForError', 'ConvertTo-FeedImageUrl', 'Get-RssImage', 'ConvertFrom-RssFeed', 'Get-Briefing', 'Get-NewsFeed', 'Remove-ExpiredAuthTransactions', 'ConvertTo-Coordinate', 'Write-FileAtomic', 'Get-CachedValue', 'Get-UnreadCount', 'Get-UnreadMessageIds', 'Encode-QueryValue', 'Get-EventAttribute', 'ConvertTo-EventDate', 'ConvertFrom-EtathkaraEvents', 'Get-PlatinumlistEventUrls', 'ConvertFrom-PlatinumlistEventDetail', 'ConvertFrom-WherepicksEvents', 'ConvertFrom-PlanJordanEvents', 'Get-MissingConcertUrls', 'ConvertFrom-WherepicksEventDetail', 'Get-JordanEvents', 'Invoke-WithHasDataLock', 'Read-HasDataState', 'Write-HasDataState', 'Get-HasDataKeywords', 'ConvertFrom-HasDataReels', 'Get-HasDataSettings', 'Get-HasDataFailureReason', 'Get-HasDataLeads', 'Invoke-WithPerigonLock', 'Read-PerigonState', 'Write-PerigonState', 'Get-PerigonKeywords', 'ConvertFrom-PerigonPosts', 'Get-PerigonSettings', 'Get-PerigonLeads'
+$wanted = 'Get-LastFourDigits', 'Get-HttpStatusForError', 'ConvertTo-FeedImageUrl', 'Get-RssImage', 'ConvertFrom-RssFeed', 'Get-Briefing', 'Get-NewsFeed', 'Remove-ExpiredAuthTransactions', 'ConvertTo-Coordinate', 'Write-FileAtomic', 'Get-CachedValue', 'Get-UnreadCount', 'Get-UnreadMessageIds', 'Encode-QueryValue', 'Get-EventAttribute', 'ConvertTo-EventDate', 'ConvertFrom-EtathkaraEvents', 'Get-PlatinumlistEventUrls', 'ConvertFrom-PlatinumlistEventDetail', 'ConvertFrom-WherepicksEvents', 'ConvertFrom-PlanJordanEvents', 'ConvertFrom-JoVibeEvents', 'Get-JoVibeEventUrls', 'ConvertFrom-JoVibeEventDetail', 'Get-JFAEventUrls', 'ConvertFrom-JFAEventDetail', 'Get-MissingConcertUrls', 'ConvertFrom-WherepicksEventDetail', 'Get-JordanEvents', 'Invoke-WithHasDataLock', 'Read-HasDataState', 'Write-HasDataState', 'Get-HasDataKeywords', 'ConvertFrom-HasDataReels', 'Get-HasDataSettings', 'Get-HasDataFailureReason', 'Get-HasDataLeads', 'Invoke-WithPerigonLock', 'Read-PerigonState', 'Write-PerigonState', 'Get-PerigonKeywords', 'ConvertFrom-PerigonPosts', 'Get-PerigonSettings', 'Get-PerigonLeads'
 $wanted += 'Get-ProviderConfig', 'Start-ProviderAuthorization', 'Complete-ProviderAuthorization', 'Get-AccessTokenCore', 'Get-MailMessages', 'New-RandomToken', 'ConvertTo-Base64Url'
 $wanted += 'ConvertFrom-InstagramEmbed', 'Get-InstagramEmbed', 'Get-PerigonEntryContext'
 $wanted += 'ConvertTo-PerigonTimestamp', 'Test-RecentPerigonTimestamp'
+$wanted += 'ConvertFrom-TzkrtiEvents', 'ConvertFrom-EventbriteEvents', 'Get-BookatEventUrls', 'ConvertFrom-BookatEventDetail', 'ConvertFrom-RoyaJordanNews'
+$wanted += 'Repair-PerigonCaptionEncoding', 'Get-PerigonResponse'
+$wanted += 'ConvertFrom-GoogleNewsFeed'
+$wanted += 'Get-EventDetails'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true)) {
   . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -90,21 +94,157 @@ $unverifiedRejected = $false
 try { $null = @(ConvertFrom-PlatinumlistEventDetail ($platinumDetail -replace '10 January 2027', '11 January 2027') $platinumUrl) } catch { $unverifiedRejected = $true }
 Assert-Equal 'Platinumlist rejects inconsistent dates' $true $unverifiedRejected
 
+$joVibe = '<a href="/events/Disco"><span>31DEC</span><span>Concert</span>Disco Night – New Year</a><a href="/events/Party"><span>01JAN</span><span>Concert</span>DJ Party Night</a>'
+$joEvents = @(ConvertFrom-JoVibeEvents $joVibe)
+Assert-Equal 'Jo Vibe excludes party listings' 1 $joEvents.Count
+Assert-Equal 'Jo Vibe uses direct event link' 'https://jo-vibe.com/events/Disco' $joEvents[0].url
+Assert-Equal 'Jo Vibe retains source' 'Jo Vibe' $joEvents[0].source
+$joUrls = @(Get-JoVibeEventUrls '<a href="/events/Disco">Piano</a><a href="/events/Disco">Again</a>')
+Assert-Equal 'Jo Vibe deduplicates event links' 1 $joUrls.Count
+$joDetail = '"slug":"Disco","name":"Piano night","description":"A concert","startDate":"2027-01-10","endDate":"2027-01-10","startTime":"19:30:00","status":"on_sale"'
+$joEvent = @(ConvertFrom-JoVibeEventDetail $joDetail $joUrls[0])
+Assert-Equal 'Jo Vibe detail keeps date' '2027-01-10' $joEvent[0].startDate
+Assert-Equal 'Jo Vibe detail keeps time' '19:30' $joEvent[0].time
+
+$jfaUrls = @(Get-JFAEventUrls '<a href="/event/al-salt-vs-dugra--jordan-pro-league-2026-2027">Match</a><a href="/event/al-salt-vs-dugra--jordan-pro-league-2026-2027">Again</a>')
+Assert-Equal 'JFA deduplicates match links' 1 $jfaUrls.Count
+$jfaDetail = '<h4>Al-Salt VS Dugra / Jordan PRO League 2026-2027</h4><span>Wednesday 23 December 2026, 04:00 pm - 08:00 pm</span>'
+$jfaEvent = @(ConvertFrom-JFAEventDetail $jfaDetail $jfaUrls[0])
+Assert-Equal 'JFA keeps match date' '2026-12-23' $jfaEvent[0].startDate
+Assert-Equal 'JFA converts match time to 24-hour' '16:00' $jfaEvent[0].time
+Assert-Equal 'JFA uses direct match link' 'https://www.ticket-jfa.jo/event/al-salt-vs-dugra--jordan-pro-league-2026-2027' $jfaEvent[0].url
+
+$tzkrti = @'
+[{"id":123,"name":{"en":"Piano recital"},"start_date":"Sun, Jan 10, 2027 7:30 PM","place":{"en":"Theatre"},"city_name":{"en":"Amman"},"place_obj":{"city":{"country":{"iso":"JO"}}},"is_past":0},{"id":124,"name":{"en":"Overseas concert"},"start_date":"Sun, Jan 10, 2027 7:30 PM","place_obj":{"city":{"country":{"iso":"US"}}},"is_past":0},{"id":125,"name":{"en":"DJ Party"},"start_date":"Sun, Jan 10, 2027 7:30 PM","place_obj":{"city":{"country":{"iso":"JO"}}},"is_past":0},{"id":126,"name":{"en":"Invalid date"},"start_date":"not a date","place_obj":{"city":{"country":{"iso":"JO"}}},"is_past":0}]
+'@
+$tzkrtiHtml = '<events-carousel :events="' + [Net.WebUtility]::HtmlEncode($tzkrti) + '"></events-carousel>'
+$tzkrtiEvents = @(ConvertFrom-TzkrtiEvents ($tzkrtiHtml + $tzkrtiHtml))
+Assert-Equal 'Tzkrti filters foreign, party and invalid events and deduplicates' 1 $tzkrtiEvents.Count
+Assert-Equal 'Tzkrti retains Jordan local time' '19:30' $tzkrtiEvents[0].time
+Assert-Equal 'Tzkrti links to the listed event' 'https://tzkrti.com/en/events/123' $tzkrtiEvents[0].url
+$badTzkrti = $false
+try { $null = @(ConvertFrom-TzkrtiEvents '<html>Unavailable</html>') } catch { $badTzkrti = $true }
+Assert-Equal 'Tzkrti reports unrecognized response' $true $badTzkrti
+
+$eventbrite = '<script type="application/ld+json">{"@type":"ItemList","itemListElement":[{"item":{"@type":"Event","name":"Jordan workshop","startDate":"2027-01-10","endDate":"2027-01-11","url":"https://www.eventbrite.com/e/workshop-tickets-123","location":{"name":"Hall","address":{"addressCountry":"JO","addressLocality":"Amman"}}}},{"item":{"@type":"Event","name":"Foreign event","startDate":"2027-01-10","url":"https://www.eventbrite.com/e/foreign-tickets-124","location":{"address":{"addressCountry":"US"}}}},{"item":{"@type":"Event","name":"Cancelled","startDate":"2027-01-10","url":"https://www.eventbrite.com/e/cancelled-tickets-125","eventStatus":"https://schema.org/EventCancelled","location":{"address":{"addressCountry":"JO"}}}}]}</script>'
+$eventbriteEvents = @(ConvertFrom-EventbriteEvents $eventbrite)
+Assert-Equal 'Eventbrite filters foreign and cancelled events' 1 $eventbriteEvents.Count
+Assert-Equal 'Eventbrite retains date range' '2027-01-11' $eventbriteEvents[0].endDate
+Assert-Equal 'Eventbrite does not guess time' '' $eventbriteEvents[0].time
+$badEventbrite = $false
+try { $null = @(ConvertFrom-EventbriteEvents '<html>Unavailable</html>') } catch { $badEventbrite = $true }
+Assert-Equal 'Eventbrite reports unrecognized response' $true $badEventbrite
+
+Assert-Equal 'BOOK@ recognizes empty listings' 0 @(Get-BookatEventUrls '<div class="listing-empty"><h3>No events found</h3></div>').Count
+$unavailableBookat = $false
+try { $null = @(Get-BookatEventUrls '<html>Unavailable</html>') } catch { $unavailableBookat = $true }
+Assert-Equal 'BOOK@ reports unrecognized response' $true $unavailableBookat
+$bookatUrl = 'https://bookat.net/event/piano/123'
+$bookatDetail = '<div class="event-details-content"><h2 class="title">Piano recital</h2><li>Sun, 10th Jan 2027</li><p>Amman, Jordan</p><a href="//calendar.google.com/?dates=20270110T1930/20270110T2130&ctz=Asia/Amman">Calendar</a><footer>'
+$bookatEvent = @(ConvertFrom-BookatEventDetail $bookatDetail $bookatUrl)
+Assert-Equal 'BOOK@ retains verified event date' '2027-01-10' $bookatEvent[0].startDate
+Assert-Equal 'BOOK@ retains Jordan event time' '19:30' $bookatEvent[0].time
+Assert-Equal 'BOOK@ excludes unverified foreign location' 0 @(ConvertFrom-BookatEventDetail ($bookatDetail -replace 'Amman, Jordan', 'London, UK') $bookatUrl).Count
+Assert-Equal 'BOOK@ excludes finished listings' 0 @(ConvertFrom-BookatEventDetail ($bookatDetail -replace 'Piano recital</h2>', 'Piano recital<span>Over</span></h2>') $bookatUrl).Count
+$badBookat = $false
+try { $null = @(ConvertFrom-BookatEventDetail ($bookatDetail -replace '10th Jan', '11th Jan') $bookatUrl) } catch { $badBookat = $true }
+Assert-Equal 'BOOK@ rejects conflicting dates' $true $badBookat
+
+$probe = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+$probe.Start()
+$testPort = $probe.LocalEndpoint.Port
+$probe.Stop()
+$listener = New-Object System.Net.HttpListener
+$listener.Prefixes.Add("http://127.0.0.1:$testPort/")
+$listener.Start()
+$detailServer = [powershell]::Create()
+$null = $detailServer.AddScript({
+  param($Listener)
+  $contexts = @($Listener.GetContext(), $Listener.GetContext())
+  foreach ($context in $contexts) {
+    try {
+      if ($context.Request.Url.AbsolutePath -eq '/failure') { $context.Response.StatusCode = 503 }
+      else {
+        $context.Response.ContentType = 'text/html; charset=utf-8'
+        $bytes = [Text.Encoding]::UTF8.GetBytes('detail')
+        $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+      }
+      $context.Response.Close()
+    } catch { }
+  }
+  $last = $Listener.GetContext()
+  if ($last.Request.Url.AbsolutePath -eq '/failure') { $last.Response.StatusCode = 503 }
+  else {
+    $last.Response.ContentType = 'text/html; charset=utf-8'
+    $bytes = [Text.Encoding]::UTF8.GetBytes('detail')
+    $last.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+  }
+  $last.Response.Close()
+}).AddArgument($listener)
+$detailServerJob = $detailServer.BeginInvoke()
+try {
+  $detailResults = @(Get-EventDetails @(
+    @{ Url = "http://127.0.0.1:$testPort/one"; Expected = 'one' },
+    @{ Url = "http://127.0.0.1:$testPort/two"; Expected = 'two' },
+    @{ Url = "http://127.0.0.1:$testPort/failure"; Expected = 'failure' }
+  ))
+  Assert-Equal 'event details preserve request order' 'one,two,failure' (($detailResults | ForEach-Object { $_.Expected }) -join ',')
+  Assert-Equal 'event detail requests overlap' 2 @($detailResults | Where-Object { $_.Content -eq 'detail' }).Count
+  Assert-Equal 'failed event detail reports an error' $true ([bool]$detailResults[2].Error)
+} finally {
+  $listener.Stop()
+  $detailServer.Dispose()
+  $listener.Close()
+}
+
 $script:ApiCache = [hashtable]::Synchronized(@{})
 function Invoke-WebRequest {
   param($Method, $Uri, [switch]$UseBasicParsing, $TimeoutSec, $Headers)
+  $script:eventRequests += [string]$Uri
   if ($Uri -like '*etathkara.com*') { return @{ Content = $etathkara } }
   if ($Uri -like '*platinumlist.net*') { return @{ Content = '<html>Queue-it: You are now in line</html>' } }
   if ($Uri -like '*wherepicks.com*') {
     return @{ Content = '<script type="application/ld+json">{"@type":"ItemList","numberOfItems":1}</script><article class="card" data-k="concerts"><span data-start="2027-01-10"></span><button class="save" data-t="Piano recital" data-u="/en/e/pl1/piano"></button></article>' }
   }
+  if ($Uri -eq 'https://jo-vibe.com/events?listType=explore') {
+    return @{ Content = '<a href="/events/Disco">Piano</a><a href="/events/Unavailable">Unavailable</a>' }
+  }
   throw 'Source unavailable'
 }
+$script:eventRequests = @()
 $aggregate = Get-JordanEvents
 Assert-Equal 'direct ticketing listing wins duplicate' 'eTathkara' @($aggregate.events | Where-Object { $_.title -eq 'Piano recital' })[0].source
 Assert-Equal 'duplicate listings are suppressed' 1 @($aggregate.events | Where-Object { $_.title -eq 'Piano recital' }).Count
 Assert-Equal 'access gate surfaced as partial failure' $true ($aggregate.unavailable -contains 'Platinumlist')
 Assert-Equal 'other source failure surfaced' $true ($aggregate.unavailable -contains 'Plan Jordan')
+$script:ApiCache.Clear()
+$script:eventRequests = @()
+$single = Get-JordanEvents -Source 'eTathkara'
+Assert-Equal 'single source returns its events' 'eTathkara' $single.events[0].source
+Assert-Equal 'single source makes no unrelated requests' 1 $script:eventRequests.Count
+$null = Get-JordanEvents -Source 'eTathkara'
+Assert-Equal 'single source is cached' 1 $script:eventRequests.Count
+$null = Get-JordanEvents -Source 'Wherepicks Amman'
+$null = Get-JordanEvents -Source 'eTathkara' -Force $true
+Assert-Equal 'force refreshes only the requested source' 3 $script:eventRequests.Count
+$null = Get-JordanEvents -Source 'Wherepicks Amman'
+Assert-Equal 'force preserves other source caches' 3 $script:eventRequests.Count
+$badSource = $false
+try { $null = Get-JordanEvents -Source 'unknown' } catch { $badSource = $true }
+Assert-Equal 'unknown event source is rejected' $true $badSource
+function Get-EventDetails {
+  param([object[]]$Requests)
+  foreach ($request in $Requests) {
+    if ($request.Expected -eq '/events/Disco') {
+      [pscustomobject]@{ Expected = $request.Expected; Content = $joDetail; Error = '' }
+    } else {
+      [pscustomobject]@{ Expected = $request.Expected; Content = ''; Error = 'detail unavailable' }
+    }
+  }
+}
+$partial = Get-JordanEvents -Source 'Jo Vibe' -Force $true
+Assert-Equal 'source keeps successful event details' 'Piano night' $partial.events[0].title
+Assert-Equal 'source reports failed event details' $true ($partial.unavailable -contains 'some Jo Vibe event details')
 
 Add-Type -AssemblyName System.Security
 $posts = [pscustomobject]@{ reels = @(
@@ -198,16 +338,40 @@ Assert-Equal 'Instagram embed reports missing caption' $true $noCaptionRejected
 $badPerigonRejected = $false
 try { $null = @(ConvertFrom-PerigonPosts ([pscustomobject]@{ error = 'failure'; results = @() })) } catch { $badPerigonRejected = $true }
 Assert-Equal 'Perigon rejects error response' $true $badPerigonRejected
+$arabicCaption = [regex]::Unescape('\u0641\u0639\u0627\u0644\u064a\u0627\u062a \u0639\u0645\u0627\u0646')
+$brokenArabic = [Text.Encoding]::GetEncoding(28591).GetString([Text.Encoding]::UTF8.GetBytes($arabicCaption))
+$emoji = [char]::ConvertFromUtf32(0x1F3B5)
+Assert-Equal 'Perigon repairs cached Arabic without altering emoji' ("Market $arabicCaption $emoji") (Repair-PerigonCaptionEncoding "Market $brokenArabic $emoji")
+Assert-Equal 'Perigon preserves already-correct Arabic' $arabicCaption (Repair-PerigonCaptionEncoding $arabicCaption)
+Assert-Equal 'Perigon preserves ordinary Latin text' ([regex]::Unescape('Caf\u00e9')) (Repair-PerigonCaptionEncoding ([regex]::Unescape('Caf\u00e9')))
+$originalWebRequest = (Get-Command Invoke-WebRequest).ScriptBlock
+$script:wirePayload = '{"status":200,"results":[{"caption":"' + $arabicCaption + '","url":"https://www.instagram.com/p/Arabic/"}]}'
+function Invoke-WebRequest {
+  param($Method, $Uri, $Headers, [switch]$UseBasicParsing, $TimeoutSec, $MaximumRedirection)
+  Assert-Equal 'Perigon response request keeps redirects disabled' 0 $MaximumRedirection
+  Assert-Equal 'Perigon response request sends the API key' 'perigon-secret' $Headers['x-api-key']
+  $stream = New-Object IO.MemoryStream
+  $bytes = [Text.Encoding]::UTF8.GetBytes($script:wirePayload)
+  $stream.Write($bytes, 0, $bytes.Length)
+  return @{ RawContentStream = $stream }
+}
+try {
+  $wireResponse = Get-PerigonResponse 'https://api.perigon.io/test' 'perigon-secret'
+  Assert-Equal 'Perigon decodes UTF-8 JSON without a charset' $arabicCaption $wireResponse.results[0].caption
+  Assert-Equal 'Perigon recognizes Arabic-only event captions' 1 @(ConvertFrom-PerigonPosts $wireResponse).Count
+} finally {
+  Set-Item Function:\Invoke-WebRequest $originalWebRequest
+}
 $script:PerigonPath = Join-Path $env:TEMP "daybook-perigon-test-$([guid]::NewGuid().ToString('N')).bin"
 $script:perigonCalls = 0
 $script:perigonFail = $false
-function Invoke-RestMethod {
-  param($Method, $Uri, $Headers, $TimeoutSec, $MaximumRedirection)
+function Get-PerigonResponse {
+  param($Uri, $Key)
   $script:perigonCalls++
   if ($Uri -notmatch '^https://api\.perigon\.io/v1/social/instagram/posts\?keywords=' -or $Uri -notmatch '&keywords=' -or $Uri -notmatch '&country=JO&limit=100&from=([^&]+)$') { throw 'wrong Perigon request' }
   $from = [datetimeoffset]::Parse([uri]::UnescapeDataString($Matches[1]))
   if ([math]::Abs(([datetimeoffset]::UtcNow.AddDays(-7) - $from).TotalSeconds) -gt 10) { throw 'wrong Perigon date window' }
-  if ($Headers['x-api-key'] -ne 'perigon-secret') { throw 'wrong Perigon key' }
+  if ($Key -ne 'perigon-secret') { throw 'wrong Perigon key' }
   if ($script:perigonFail) { throw 'request failed' }
   return $perigonPosts
 }
@@ -218,6 +382,15 @@ try {
   $firstPerigon = Get-PerigonLeads
   Assert-Equal 'Perigon makes one combined request' 1 $script:perigonCalls
   Assert-Equal 'Perigon returns matching leads' 2 @($firstPerigon.leads).Count
+  $state = Read-PerigonState
+  $state.leads[0].context = "Market $brokenArabic $emoji"
+  Write-PerigonState $state
+  $repaired = Get-PerigonLeads
+  Assert-Equal 'Perigon repairs cached captions without another search' ("Market $arabicCaption $emoji") $repaired.leads[0].context
+  Assert-Equal 'Perigon cache repair does not consume another request' 1 $script:perigonCalls
+  $plainCache = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($script:PerigonPath), [Text.Encoding]::UTF8.GetBytes('PersonalAide.Perigon.v1'), [Security.Cryptography.DataProtectionScope]::CurrentUser)
+  $persistedCache = [Text.Encoding]::UTF8.GetString($plainCache) | ConvertFrom-Json
+  Assert-Equal 'Perigon persists repaired captions' ("Market $arabicCaption $emoji") $persistedCache.leads[0].context
   $originalEmbed = (Get-Command Get-InstagramEmbed).ScriptBlock
   $script:embedCalls = 0
   function Get-InstagramEmbed {
@@ -355,9 +528,40 @@ try { $null = Get-Briefing 'other' } catch { $unsupportedRejected = $true }
 Assert-Equal 'unsupported topic rejected' $true $unsupportedRejected
 $aljazeeraItems = @(Get-NewsFeed 'aljazeera')
 Assert-Equal 'multi-source feed names publisher' 'Al Jazeera' $aljazeeraItems[0].source
+$royaHtml = '<a href="/news/123"><img alt="photo"></a><a href="/news/123">Jordan &amp; neighbours</a><a href="/news/123">Duplicate</a><a href="https://other.example/news/124">Foreign link</a>'
+$royaItems = @(ConvertFrom-RoyaJordanNews $royaHtml)
+Assert-Equal 'Roya extracts and deduplicates Jordan headlines' 1 $royaItems.Count
+Assert-Equal 'Roya decodes headline' 'Jordan & neighbours' $royaItems[0].title
+Assert-Equal 'Roya uses canonical news link' 'https://en.royanews.tv/news/123' $royaItems[0].url
+$badRoya = $false
+try { $null = @(ConvertFrom-RoyaJordanNews '<html>Unavailable</html>') } catch { $badRoya = $true }
+Assert-Equal 'Roya reports unrecognized response' $true $badRoya
+function Invoke-WebRequest { param($Method, $Uri, [switch]$UseBasicParsing, $TimeoutSec, $Headers) return @{ Content = $royaHtml } }
+$royaFeed = @(Get-NewsFeed 'roya-jordan')
+Assert-Equal 'Roya is available as a news feed' 'Roya News' $royaFeed[0].source
 $unsupportedFeedRejected = $false
 try { $null = Get-NewsFeed 'unknown' } catch { $unsupportedFeedRejected = $true }
 Assert-Equal 'unsupported feed rejected' $true $unsupportedFeedRejected
+
+$googleRss = '<rss><channel><item><title>News - Reuters</title><link>https://news.google.com/rss/articles/123</link><source url="https://www.reuters.com">Reuters</source></item><item><title>Wrong source - Other</title><link>https://news.google.com/rss/articles/456</link><source url="https://other.example">Other</source></item><item><title>Wrong link - Reuters</title><link>https://other.example/789</link><source url="https://www.reuters.com">Reuters</source></item></channel></rss>'
+$googleItems = @(ConvertFrom-GoogleNewsFeed $googleRss 'Reuters' 'reuters.com')
+Assert-Equal 'Google News verifies publisher and link hosts' 1 $googleItems.Count
+Assert-Equal 'Google News removes duplicate publisher suffix' 'News' $googleItems[0].title
+Assert-Equal 'Google News attribution is explicit' 'Reuters via Google News' $googleItems[0].source
+$badGoogle = $false
+try { $null = @(ConvertFrom-GoogleNewsFeed '<html/>' 'Reuters' 'reuters.com') } catch { $badGoogle = $true }
+Assert-Equal 'Google News rejects malformed feeds' $true $badGoogle
+
+$jordanWord = -join @(0x0627, 0x0644, 0x0623, 0x0631, 0x062f, 0x0646 | ForEach-Object { [char]$_ })
+$script:newsTestRss = "<rss><channel><item><title>$jordanWord</title><link>https://alghad.com/Section-199/story</link></item><item><title>Other</title><link>https://alghad.com/Section-180/story</link></item></channel></rss>"
+function Invoke-WebRequest { param($Method, $Uri, [switch]$UseBasicParsing, $TimeoutSec, $Headers) return @{ Content = $script:newsTestRss } }
+$script:BriefingCache.Clear()
+Assert-Equal 'Al Ghad keeps Jordan section only' 1 @(Get-NewsFeed 'al-ghad').Count
+Assert-Equal '7iber keeps Jordan keyword matches only' 1 @(Get-NewsFeed '7iber').Count
+Assert-Equal 'BBC feed is registered' 'BBC News' @(Get-NewsFeed 'bbc-world')[0].source
+Assert-Equal 'Financial Times feed is registered' 'Financial Times' @(Get-NewsFeed 'ft-business')[0].source
+$script:newsTestRss = $googleRss
+Assert-Equal 'Reuters feed is registered' 'Reuters via Google News' @(Get-NewsFeed 'reuters')[0].source
 
 Assert-Equal 'coordinate valid' 40.7 (ConvertTo-Coordinate '40.7' -90 90)
 Assert-Equal 'coordinate out of range' '' (ConvertTo-Coordinate '95' -90 90)
