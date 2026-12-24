@@ -6,7 +6,7 @@ import { createStore, STORAGE_KEYS } from './js/store.js';
 import { createUnreadCounts } from './js/unread-counts.js';
 import { createLocalMailRead } from './js/local-mail-read.js';
 import { arrangeNewsForDisplay, createBriefingSnapshotLoader, selectBriefing } from './js/news.js';
-import { jordanToday, monthDays, calendarEventsForMonth } from './js/events.js';
+import { jordanToday, monthDays, calendarEventsForMonth, loadEventSources, EVENT_SOURCES } from './js/events.js';
 import { groupPerigonLeads, perigonTitle, createPerigonDiscards, createPerigonCalendar } from './js/perigon.js';
 
 const themeKey = 'daybook-theme';
@@ -59,6 +59,8 @@ let selectedProvider = localStorage.getItem('daybook-selected-provider') || 'goo
 let selectedOverviewTopic = 'for-you';
 let selectedBriefingTopic = 'for-you';
 let eventsData = null;
+let eventSourceResults = new Map();
+let eventsLoading = false;
 let instagramResult = null;
 let instagramContextLoading = false;
 let eventsMonth = jordanToday().slice(0, 7);
@@ -136,6 +138,7 @@ function renderNews(container, articles, emptyMessage) {
     }
     const body = makeElement('div', 'news-body');
     const heading = makeElement('h3');
+    heading.dir = 'auto';
     const link = makeElement('a', '', article.title || 'Untitled report');
     try {
       const url = new URL(article.url);
@@ -149,7 +152,11 @@ function renderNews(container, articles, emptyMessage) {
     }
     heading.append(link);
     body.append(heading);
-    if (article.summary) body.append(makeElement('p', 'news-summary', article.summary));
+    if (article.summary) {
+      const summary = makeElement('p', 'news-summary', article.summary);
+      summary.dir = 'auto';
+      body.append(summary);
+    }
     const meta = [article.source, formatDate(article.published)].filter(Boolean).join(' · ');
     if (meta) body.append(makeElement('p', 'news-meta', meta));
     item.append(body);
@@ -228,6 +235,10 @@ function renderEvents() {
   list.replaceChildren();
   const visible = selectedEventDay ? events.filter(event => event.startDate === selectedEventDay) : events;
   if (!visible.length) {
+    if (eventsLoading) {
+      list.append(makeElement('p', 'loading-note', 'Checking remaining event sources…'));
+      return;
+    }
     if (!eventsData) return;
     list.append(makeElement('p', 'empty-note', selectedEventDay ? 'No listed events start on this date.' : 'No upcoming events were found for this month.'));
     return;
@@ -272,19 +283,36 @@ function renderEvents() {
 
 async function loadEvents(force = false) {
   const status = document.getElementById('events-status');
+  const refresh = document.getElementById('refresh-events');
   const isCurrent = startRequest(status);
+  eventsLoading = true;
+  refresh.disabled = true;
   setLoading(status, 'Loading upcoming events…');
+  renderEvents();
   try {
-    const result = await requestJson(`/api/events${force ? '?refresh=1' : ''}`);
-    if (!Array.isArray(result.events) || !Array.isArray(result.unavailable)) throw new Error('The event sources returned an invalid response.');
+    const result = await loadEventSources(source => {
+      const query = new URLSearchParams({ source });
+      if (force) query.set('refresh', '1');
+      return requestJson(`/api/events?${query}`);
+    }, progress => {
+      if (!isCurrent()) return;
+      eventsLoading = progress.completed < progress.total;
+      eventSourceResults = progress.sourceResults;
+      if (progress.sourceResults.size) eventsData = progress.events;
+      status.replaceChildren();
+      if (eventsLoading) status.append(makeElement('p', 'loading-note', `Loading event sources (${progress.completed} of ${progress.total})…`));
+      if (progress.unavailable.length) status.append(makeElement('p', 'inline-error-text', `Some event sources could not be updated: ${progress.unavailable.join(', ')}. Previously loaded events may be out of date. Refresh to try again.`));
+      renderEvents();
+    }, EVENT_SOURCES, eventSourceResults);
     if (!isCurrent()) return;
-    eventsData = result.events;
-    status.replaceChildren();
-    if (result.unavailable.length) status.append(makeElement('p', 'inline-error-text', `Some event sources could not be loaded: ${result.unavailable.join(', ')}. Refresh to try again.`));
-    renderEvents();
+    if (!result.successful) throw new Error('Event sources are unavailable. Previously loaded events may be out of date. Try again shortly.');
   } catch (error) {
     if (!isCurrent()) return;
+    eventsLoading = false;
+    renderEvents();
     setError(status, 'Events', error, () => loadEvents(true));
+  } finally {
+    if (isCurrent()) refresh.disabled = false;
   }
 }
 
@@ -1188,7 +1216,7 @@ function showPage(name) {
     selectedEventDay = jordanToday();
     eventsMonth = selectedEventDay.slice(0, 7);
     renderEvents();
-    if (!eventsData) loadEvents();
+    if (!eventsData && !eventsLoading) loadEvents();
     loadInstagramEvents();
   }
 }

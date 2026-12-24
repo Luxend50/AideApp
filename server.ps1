@@ -268,6 +268,15 @@ function Invoke-WithPerigonLock {
   }
 }
 
+function Repair-PerigonCaptionEncoding {
+  param([string]$Text)
+  if ($Text -notmatch '(?:[\u00D8-\u00DB][\u0080-\u00BF]){2,}') { return $Text }
+  return [regex]::Replace($Text, '(?:[\u00D8-\u00DB][\u0080-\u00BF])+', {
+    param($match)
+    [Text.Encoding]::UTF8.GetString([Text.Encoding]::GetEncoding(28591).GetBytes($match.Value))
+  })
+}
+
 function Read-PerigonState {
   if (-not (Test-Path -LiteralPath $script:PerigonPath)) {
     return [pscustomobject]@{ key = ''; attempts = @(); leads = @(); failed = $false; scope = 'jordan-v1'; needsRescan = $false }
@@ -283,6 +292,11 @@ function Read-PerigonState {
     $state | Add-Member -NotePropertyName needsRescan -NotePropertyValue $hadLeads -Force
   }
   if ($null -eq $state.needsRescan) { throw 'Saved Perigon settings are invalid.' }
+  foreach ($lead in $state.leads) {
+    if ($lead.PSObject.Properties['context'] -and $lead.context -is [string]) {
+      $lead.context = Repair-PerigonCaptionEncoding $lead.context
+    }
+  }
   return $state
 }
 
@@ -338,6 +352,14 @@ function ConvertFrom-PerigonPosts {
   }
 }
 
+function Get-PerigonResponse {
+  param([string]$Uri, [string]$Key)
+  $response = Invoke-WebRequest -Method Get -Uri $Uri -Headers @{ 'x-api-key' = $Key } -UseBasicParsing -TimeoutSec 12 -MaximumRedirection 0
+  $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
+  $json = $utf8.GetString($response.RawContentStream.ToArray()).TrimStart([char]0xFEFF)
+  return $json | ConvertFrom-Json -ErrorAction Stop
+}
+
 function Get-PerigonSettings {
   Invoke-WithPerigonLock {
     $state = Read-PerigonState
@@ -390,7 +412,7 @@ function Get-PerigonLeads {
         $query = @(Get-PerigonKeywords | ForEach-Object { 'keywords=' + (Encode-QueryValue $_) }) -join '&'
         $from = $now.AddDays(-7).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [Globalization.CultureInfo]::InvariantCulture)
         $uri = 'https://api.perigon.io/v1/social/instagram/posts?' + $query + '&country=JO&limit=100&from=' + (Encode-QueryValue $from)
-        $response = Invoke-RestMethod -Method Get -Uri $uri -Headers @{ 'x-api-key' = [string]$state.key } -TimeoutSec 12 -MaximumRedirection 0
+        $response = Get-PerigonResponse $uri ([string]$state.key)
         $state.leads = @(ConvertFrom-PerigonPosts $response)
         $state.failed = $false
         $state.needsRescan = $false
@@ -673,6 +695,185 @@ function ConvertFrom-PlanJordanEvents {
   }
 }
 
+function ConvertFrom-TzkrtiEvents {
+  param([string]$Content)
+  $blocks = [regex]::Matches($Content, '(?s):events="([^"]*)"')
+  if ($blocks.Count -eq 0) { throw 'Tzkrti event listings could not be read.' }
+  $seen = @{}
+  foreach ($block in $blocks) {
+    try { $items = [Net.WebUtility]::HtmlDecode($block.Groups[1].Value) | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw 'Tzkrti returned invalid event data.' }
+    if ($items -isnot [array]) { throw 'Tzkrti returned an unrecognized events response.' }
+    foreach ($item in $items) {
+      $id = [string]$item.id
+      $title = [string]$item.name.en
+      if (-not $title) { $title = [string]$item.name.ar }
+      if ($id -notmatch '^\d+$' -or $seen.ContainsKey($id) -or -not $title -or $item.place_obj.city.country.iso -ne 'JO' -or $item.is_past -eq 1) { continue }
+      if ("$title $($item.category.name.en)" -match '(?i)\b(party|nightlife|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve|countdown)\b') { continue }
+      $start = [datetime]::MinValue
+      if (-not [datetime]::TryParseExact([string]$item.start_date, 'ddd, MMM d, yyyy h:mm tt', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$start)) { continue }
+      $seen[$id] = $true
+      [pscustomobject]@{
+        title = $title; startDate = $start.ToString('yyyy-MM-dd'); endDate = $start.ToString('yyyy-MM-dd')
+        time = $start.ToString('HH:mm'); venue = [string]$item.place.en; city = [string]$item.city_name.en
+        url = "https://tzkrti.com/en/events/$id"; source = 'Tzkrti'
+      }
+    }
+  }
+}
+
+function ConvertFrom-EventbriteEvents {
+  param([string]$Content)
+  $scripts = [regex]::Matches($Content, '(?is)<script\b[^>]*type="application/ld\+json"[^>]*>(.*?)</script>')
+  $found = $false
+  foreach ($script in $scripts) {
+    try { $list = $script.Groups[1].Value | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw 'Eventbrite returned invalid event data.' }
+    if ($list.'@type' -ne 'ItemList') { continue }
+    $found = $true
+    foreach ($entry in $list.itemListElement) {
+      $item = $entry.item
+      $url = [string]$item.url
+      $start = ConvertTo-EventDate ([string]$item.startDate)
+      $end = ConvertTo-EventDate ([string]$item.endDate)
+      if ($item.'@type' -ne 'Event' -or -not $item.name -or -not $start -or $item.location.address.addressCountry -ne 'JO' -or $url -notmatch '^https://www\.eventbrite\.com/e/[a-zA-Z0-9-]+$') { continue }
+      if ($item.eventStatus -match 'EventCancelled|EventPostponed' -or "$($item.name) $($item.description)" -match '(?i)\b(party|nightlife|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve|countdown)\b') { continue }
+      if (-not $end -or $end -lt $start) { $end = $start }
+      [pscustomobject]@{
+        title = [string]$item.name; startDate = $start; endDate = $end; time = ''
+        venue = [string]$item.location.name; city = [string]$item.location.address.addressLocality
+        url = $url; source = 'Eventbrite'
+      }
+    }
+  }
+  if (-not $found) { throw 'Eventbrite event listings could not be read.' }
+}
+
+function Get-BookatEventUrls {
+  param([string]$Content)
+  $links = [regex]::Matches($Content, 'https://bookat\.net/event/[a-zA-Z0-9%_-]+/\d+')
+  if ($links.Count -eq 0 -and $Content -notmatch '(?is)class="listing-empty"[^>]*>.*?No events found') { throw 'BOOK@ event listings could not be read.' }
+  $links | ForEach-Object { $_.Value } | Select-Object -Unique
+}
+
+function ConvertFrom-BookatEventDetail {
+  param([string]$Content, [string]$ExpectedUrl)
+  if ($ExpectedUrl -notmatch '^https://bookat\.net/event/[a-zA-Z0-9%_-]+/\d+$') { throw 'Invalid BOOK@ event link.' }
+  $heading = [regex]::Match($Content, '(?is)<h2\s+class="title"[^>]*>(.*?)</h2>')
+  $calendar = [regex]::Match($Content, 'dates=(\d{8})T(\d{4})/(\d{8})T\d{4}&(?:amp;)?ctz=Asia/Amman')
+  $visible = [regex]::Match($Content, '(?i)(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+(\d{1,2})(?:st|nd|rd|th)\s+([A-Za-z]{3})\s+(\d{4})')
+  if (-not $heading.Success -or -not $calendar.Success -or -not $visible.Success) { throw 'BOOK@ event details could not be read.' }
+  if ($heading.Value -match '(?i)>\s*(Over|Cancelled|Canceled|Postponed)\s*<') { return }
+  $title = [Net.WebUtility]::HtmlDecode(($heading.Groups[1].Value -replace '<[^>]*>', '')).Trim()
+  $startDate = [datetime]::MinValue
+  $endDate = [datetime]::MinValue
+  $displayDate = [datetime]::MinValue
+  if (-not [datetime]::TryParseExact($calendar.Groups[1].Value, 'yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$startDate) -or
+      -not [datetime]::TryParseExact($calendar.Groups[3].Value, 'yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$endDate) -or
+      -not [datetime]::TryParseExact(('{0} {1} {2}' -f $visible.Groups[1].Value, $visible.Groups[2].Value, $visible.Groups[3].Value), 'd MMM yyyy', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$displayDate) -or $startDate -ne $displayDate) { throw 'BOOK@ returned inconsistent event dates.' }
+  $details = [regex]::Match($Content, '(?is)<div class="event-details-content">(.*?)(?:<footer\b|$)').Groups[1].Value
+  if (-not $title -or $details -notmatch '(?i)\bJordan\b' -or $title -match '(?i)\b(party|nightlife|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve|countdown)\b') { return }
+  if ($endDate -lt $startDate) { $endDate = $startDate }
+  $clock = $calendar.Groups[2].Value
+  [pscustomobject]@{
+    title = $title; startDate = $startDate.ToString('yyyy-MM-dd'); endDate = $endDate.ToString('yyyy-MM-dd')
+    time = $clock.Substring(0, 2) + ':' + $clock.Substring(2, 2); venue = ''; city = ''
+    url = $ExpectedUrl; source = 'BOOK@'
+  }
+}
+
+function ConvertFrom-JoVibeEvents {
+  param([string]$Content)
+  if ($Content -notmatch 'jo-vibe|jovibe|/events/') { throw 'Jo Vibe returned an unrecognized events page.' }
+  $cards = [regex]::Matches($Content, '(?is)<a\b[^>]*href="/events/[^"]*"[^>]*>.*?</a>')
+  foreach ($card in $cards) {
+    $html = $card.Value
+    if ($html -match '(?i)\b(party|nightlife|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve|countdown)\b') { continue }
+    $link = [regex]::Match($html, 'href="(/events/[^"]*)"')
+    $date = [regex]::Match($html, '([0-3]\d)(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)')
+    $titleMatch = [regex]::Match($html, '(?is)(?:Concert|Family Activity|Workshop|Sports|Party)([^<]+)')
+    $title = ''
+    if ($titleMatch.Success) { $title = [Net.WebUtility]::HtmlDecode($titleMatch.Groups[1].Value).Trim() }
+    if (-not $title) {
+      $title = [regex]::Match($html, '(?is)(?:</span>\s*)?([^<>]{3,160})\s*(?:</a>|$)')
+      if ($title.Success) { $title = [Net.WebUtility]::HtmlDecode($title.Groups[1].Value).Trim() }
+    }
+    if (-not $link.Success -or -not $date.Success -or -not $title) { continue }
+    $year = [datetime]::UtcNow.Year
+    $start = [datetime]::MinValue
+    $dateText = $date.Groups[1].Value + $date.Groups[2].Value + $year
+    if (-not [datetime]::TryParseExact($dateText, 'ddMMMyyyy', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$start)) { continue }
+    if ($start.Date -lt [datetime]::UtcNow.Date) { $start = $start.AddYears(1) }
+    if ("$title" -match '(?i)\b(party|nightlife|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve|countdown)\b') { continue }
+    $venue = [regex]::Match($html, '(?is)(?:Mövenpick Hotel Amman|Dunes Club[^<]*|Rumors Lounge[^<]*|Trax Jo[^<]*|[A-Z][^<]{2,80})').Value
+    [pscustomobject]@{
+      title = $title; startDate = $start.ToString('yyyy-MM-dd'); endDate = $start.ToString('yyyy-MM-dd'); time = ''
+      venue = [Net.WebUtility]::HtmlDecode($venue).Trim(); city = 'Amman'
+      url = 'https://jo-vibe.com' + $link.Groups[1].Value; source = 'Jo Vibe'
+    }
+  }
+}
+
+function Get-JoVibeEventUrls {
+  param([string]$Content)
+  $links = [regex]::Matches($Content, 'href="/events/([a-zA-Z0-9_-]+)"')
+  if ($links.Count -eq 0) { throw 'Jo Vibe event listings could not be read.' }
+  $links | ForEach-Object { '/events/' + $_.Groups[1].Value } | Select-Object -Unique
+}
+
+function ConvertFrom-JoVibeEventDetail {
+  param([string]$Content, [string]$ExpectedUrl)
+  if ($ExpectedUrl -notmatch '^/events/[a-zA-Z0-9_-]+$') { throw 'Invalid Jo Vibe event link.' }
+  $name = [regex]::Match($Content, 'alt="([^"]+)"')
+  $alts = [regex]::Matches($Content, 'alt="([^"]+)"')
+  foreach ($alt in $alts) {
+    $candidate = [Net.WebUtility]::HtmlDecode($alt.Groups[1].Value).Trim()
+    if ($candidate -and $candidate -notmatch '(?i)^jo vibe$|gateway|photo \d+ of \d+$') { $name = $alt; break }
+  }
+  if (-not $name.Success) { $name = [regex]::Match($Content, '"name":"((?:\\.|[^"])*)"') }
+  $startMatch = [regex]::Match($Content, 'startDate.{0,20}(\d{4}-\d{2}-\d{2})')
+  $endMatch = [regex]::Match($Content, 'endDate.{0,20}(\d{4}-\d{2}-\d{2})')
+  $timeMatch = [regex]::Match($Content.Replace('\"', '"'), '"startTime"\s*:\s*"((?:[01]\d|2[0-3]):[0-5]\d)')
+  if (-not $name.Success -or -not $startMatch.Success -or -not $endMatch.Success) { throw 'Jo Vibe event details could not be read.' }
+  $title = [Net.WebUtility]::HtmlDecode($name.Groups[1].Value.Replace('\u0026', '&').Replace('\u2019', "`u2019")).Trim()
+  $start = ConvertTo-EventDate $startMatch.Groups[1].Value
+  $end = ConvertTo-EventDate $endMatch.Groups[1].Value
+  if (-not $title -or -not $start -or -not $end) { throw 'Jo Vibe returned invalid event details.' }
+  if ($title -match '(?i)\b(party|nightlife|nightclub|rave|dj|nye|new year(?:[\u0027\u2019]?s)? eve|countdown)\b') { return }
+  if ($Content -match '"status":"(?:cancelled|cancelled|ended)"') { return }
+  $time = if ($timeMatch.Success) { $timeMatch.Groups[1].Value } else { '' }
+  $venue = ''
+  $venueMatch = [regex]::Match($Content, '(Rumors Lounge|Dunes Club[^"\\]*|Trax Jo|Mövenpick Hotel Amman|Islamic Educational College[^"\\]*)')
+  if ($venueMatch.Success) { $venue = [Net.WebUtility]::HtmlDecode($venueMatch.Groups[1].Value) }
+  [pscustomobject]@{
+    title = $title; startDate = $start; endDate = $end; time = $time
+    venue = $venue; city = 'Amman'; url = 'https://jo-vibe.com' + $ExpectedUrl; source = 'Jo Vibe'
+  }
+}
+
+function Get-JFAEventUrls {
+  param([string]$Content)
+  $links = [regex]::Matches($Content, 'href="(/event/[a-zA-Z0-9_-]+)"')
+  if ($links.Count -eq 0) { throw 'Jordan Football Association ticket listings could not be read.' }
+  $links | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
+}
+
+function ConvertFrom-JFAEventDetail {
+  param([string]$Content, [string]$ExpectedUrl)
+  if ($ExpectedUrl -notmatch '^/event/[a-zA-Z0-9_-]+$') { throw 'Invalid Jordan Football Association event link.' }
+  $heading = [regex]::Match($Content, '(?is)<h4[^>]*>(.*?)</h4>')
+  $date = [regex]::Match($Content, '(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\s+(\d{1,2})\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{4}),?\s+([0-2]\d:[0-5]\d\s+[ap]m)', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+  if (-not $heading.Success -or -not $date.Success) { throw 'Jordan Football Association event details could not be read.' }
+  $title = [Net.WebUtility]::HtmlDecode(($heading.Groups[1].Value -replace '<[^>]+>', '')).Trim()
+  $dateText = '{0} {1} {2} {3}' -f $date.Groups[2].Value, $date.Groups[3].Value, $date.Groups[4].Value, $date.Groups[5].Value
+  $start = [datetime]::MinValue
+  if (-not [datetime]::TryParseExact($dateText, 'd MMMM yyyy h:mm tt', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$start)) { throw 'Jordan Football Association returned an invalid event date.' }
+  [pscustomobject]@{
+    title = $title; startDate = $start.ToString('yyyy-MM-dd'); endDate = $start.ToString('yyyy-MM-dd'); time = $start.ToString('HH:mm')
+    venue = ''; city = 'Amman'; url = 'https://www.ticket-jfa.jo' + $ExpectedUrl; source = 'Jordan Football Association'
+  }
+}
+
 function Get-MissingConcertUrls {
   param([string]$Content, [object[]]$Events)
   $known = @{}
@@ -715,54 +916,109 @@ function ConvertFrom-WherepicksEventDetail {
   throw 'Wherepicks event details were missing.'
 }
 
+function Get-EventDetails {
+  param([object[]]$Requests)
+  if (-not $Requests.Count) { return }
+  $pool = [runspacefactory]::CreateRunspacePool(1, 4)
+  $jobs = @()
+  try {
+    $pool.Open()
+    foreach ($request in $Requests) {
+      $shell = [powershell]::Create()
+      $shell.RunspacePool = $pool
+      $null = $shell.AddScript({
+        param($Url, $Expected)
+        try {
+          $response = Invoke-WebRequest -Method Get -Uri $Url -UseBasicParsing -TimeoutSec 8 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
+          [pscustomobject]@{ Expected = $Expected; Content = [string]$response.Content; Error = '' }
+        } catch {
+          [pscustomobject]@{ Expected = $Expected; Content = ''; Error = $_.Exception.Message }
+        }
+      }).AddArgument($request.Url).AddArgument($request.Expected)
+      $jobs += @{ Shell = $shell; Handle = $shell.BeginInvoke() }
+    }
+    foreach ($job in $jobs) {
+      $job.Shell.EndInvoke($job.Handle)
+    }
+  } finally {
+    foreach ($job in $jobs) { $job.Shell.Dispose() }
+    $pool.Dispose()
+  }
+}
+
 function Get-JordanEvents {
-  param([bool]$Force = $false)
-  if ($Force) { $script:ApiCache.Remove('jordan-events') }
-  return Get-CachedValue 'jordan-events' 10 {
-    $sources = @(
+  param([bool]$Force = $false, [string]$Source = '')
+  $sources = @(
       @{ label = 'eTathkara'; url = 'https://etathkara.com/api/events/listAllEvents'; parser = 'ConvertFrom-EtathkaraEvents' },
       @{ label = 'Platinumlist'; url = 'https://jordan.platinumlist.net/'; parser = 'Get-PlatinumlistEventUrls' },
       @{ label = 'Wherepicks Amman'; url = 'https://wherepicks.com/en/jordan/amman'; parser = 'ConvertFrom-WherepicksEvents' },
       @{ label = 'Wherepicks Jordan'; url = 'https://wherepicks.com/en/jordan'; parser = 'ConvertFrom-WherepicksEvents' },
       @{ label = 'Wherepicks concerts'; url = 'https://wherepicks.com/en/jordan/amman/concerts'; parser = 'ConvertFrom-WherepicksEvents' },
-      @{ label = 'Plan Jordan'; url = 'https://planjordan.com/en/events/'; parser = 'ConvertFrom-PlanJordanEvents' }
-    )
+      @{ label = 'Plan Jordan'; url = 'https://planjordan.com/en/events/'; parser = 'ConvertFrom-PlanJordanEvents' },
+      @{ label = 'Jo Vibe'; url = 'https://jo-vibe.com/events?listType=explore'; parser = 'ConvertFrom-JoVibeEvents' },
+      @{ label = 'Jordan Football Association'; url = 'https://www.ticket-jfa.jo/'; parser = 'Get-JFAEventUrls' },
+      @{ label = 'Tzkrti'; url = 'https://tzkrti.com/en'; parser = 'ConvertFrom-TzkrtiEvents' },
+      @{ label = 'Eventbrite'; url = 'https://www.eventbrite.com/d/jordan/amman/'; parser = 'ConvertFrom-EventbriteEvents' },
+      @{ label = 'BOOK@'; url = 'https://bookat.net/events'; parser = 'Get-BookatEventUrls' }
+  )
+  if ($Source) {
+    $sources = @($sources | Where-Object { $_.label -eq $Source })
+    if ($sources.Count -eq 0) { throw 'Choose a supported event source.' }
+  }
+  $cacheKey = if ($Source) { "jordan-events:$Source" } else { 'jordan-events' }
+  if ($Force) { $script:ApiCache.Remove($cacheKey) }
+  return Get-CachedValue $cacheKey 10 {
     $events = @()
     $unavailable = @()
     $successes = 0
-    foreach ($source in $sources) {
+    foreach ($eventSource in $sources) {
       try {
-        $response = Invoke-WebRequest -Method Get -Uri $source.url -UseBasicParsing -TimeoutSec 12 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
-        if ($source.label -eq 'Platinumlist') {
-          $urls = @(& $source.parser ([string]$response.Content) | Select-Object -First 8)
-          foreach ($url in $urls) {
-            try {
-              $detail = Invoke-WebRequest -Method Get -Uri $url -UseBasicParsing -TimeoutSec 8 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
-              $events += @(ConvertFrom-PlatinumlistEventDetail ([string]$detail.Content) $url)
-            } catch {
-              Write-Warning "Could not load a Platinumlist event: $($_.Exception.Message)"
-              if ($unavailable -notcontains 'some Platinumlist event details') { $unavailable += 'some Platinumlist event details' }
-            }
-          }
+        $response = Invoke-WebRequest -Method Get -Uri $eventSource.url -UseBasicParsing -TimeoutSec 12 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
+        $detailRequests = @()
+        $detailParser = ''
+        $detailWarning = ''
+        if ($eventSource.label -eq 'Platinumlist') {
+          $urls = @(& $eventSource.parser ([string]$response.Content) | Select-Object -First 8)
+          $detailParser = 'ConvertFrom-PlatinumlistEventDetail'
+          $detailWarning = 'some Platinumlist event details'
+          $detailRequests = @($urls | ForEach-Object { @{ Url = $_; Expected = $_ } })
+        } elseif ($eventSource.label -eq 'Jordan Football Association') {
+          $urls = @(& $eventSource.parser ([string]$response.Content) | Select-Object -First 8)
+          $detailParser = 'ConvertFrom-JFAEventDetail'
+          $detailWarning = 'some Jordan Football Association event details'
+          $detailRequests = @($urls | ForEach-Object { @{ Url = 'https://www.ticket-jfa.jo' + $_; Expected = $_ } })
+        } elseif ($eventSource.label -eq 'BOOK@') {
+          $urls = @(& $eventSource.parser ([string]$response.Content) | Select-Object -First 8)
+          $detailParser = 'ConvertFrom-BookatEventDetail'
+          $detailWarning = 'some BOOK@ event details'
+          $detailRequests = @($urls | ForEach-Object { @{ Url = $_; Expected = $_ } })
+        } elseif ($eventSource.label -eq 'Jo Vibe') {
+          $urls = @(Get-JoVibeEventUrls ([string]$response.Content) | Select-Object -First 8)
+          $detailParser = 'ConvertFrom-JoVibeEventDetail'
+          $detailWarning = 'some Jo Vibe event details'
+          $detailRequests = @($urls | ForEach-Object { @{ Url = 'https://jo-vibe.com' + $_; Expected = $_ } })
         } else {
-          $events += @(& $source.parser ([string]$response.Content))
+          $events += @(& $eventSource.parser ([string]$response.Content))
+        }
+        if ($eventSource.label -eq 'Wherepicks concerts') {
+          $missing = @(Get-MissingConcertUrls ([string]$response.Content) $events | Select-Object -First 8)
+          $detailParser = 'ConvertFrom-WherepicksEventDetail'
+          $detailWarning = 'some Wherepicks concert details'
+          $detailRequests = @($missing | ForEach-Object { @{ Url = $_; Expected = $_ } })
+        }
+        foreach ($detail in @(Get-EventDetails $detailRequests)) {
+          try {
+            if ($detail.Error) { throw $detail.Error }
+            $events += @(& $detailParser $detail.Content $detail.Expected)
+          } catch {
+            Write-Warning "Could not load a $($eventSource.label) event: $($_.Exception.Message)"
+            if ($unavailable -notcontains $detailWarning) { $unavailable += $detailWarning }
+          }
         }
         $successes++
-        if ($source.label -eq 'Wherepicks concerts') {
-          $missing = @(Get-MissingConcertUrls ([string]$response.Content) $events | Select-Object -First 8)
-          foreach ($url in $missing) {
-            try {
-              $detail = Invoke-WebRequest -Method Get -Uri $url -UseBasicParsing -TimeoutSec 8 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
-              $events += @(ConvertFrom-WherepicksEventDetail ([string]$detail.Content) $url)
-            } catch {
-              Write-Warning "Could not load a Wherepicks concert: $($_.Exception.Message)"
-              if ($unavailable -notcontains 'some Wherepicks concert details') { $unavailable += 'some Wherepicks concert details' }
-            }
-          }
-        }
       } catch {
-        Write-Warning "Could not load $($source.label) events: $($_.Exception.Message)"
-        $unavailable += $source.label
+        Write-Warning "Could not load $($eventSource.label) events: $($_.Exception.Message)"
+        $unavailable += $eventSource.label
       }
     }
     if ($successes -eq 0) { throw 'Event sources are unavailable. Try again shortly.' }
@@ -1346,6 +1602,58 @@ function Get-Briefing {
   return $articles
 }
 
+function ConvertFrom-RoyaJordanNews {
+  param([string]$Content)
+  $links = [regex]::Matches($Content, '(?is)<a\b[^>]*href="/news/(\d+)"[^>]*>(.*?)</a>')
+  if ($links.Count -eq 0) { throw 'Roya Jordan news could not be read.' }
+  $seen = @{}
+  $count = 0
+  foreach ($link in $links) {
+    $id = $link.Groups[1].Value
+    $title = [Net.WebUtility]::HtmlDecode(($link.Groups[2].Value -replace '<[^>]*>', '')).Trim()
+    if (-not $title -or $seen.ContainsKey($id)) { continue }
+    $seen[$id] = $true
+    $count++
+    [pscustomobject]@{
+      title = $title; url = "https://en.royanews.tv/news/$id"; source = 'Roya News'
+      published = ''; summary = ''; topic = ''; image = ''; imageCredit = ''
+    }
+  }
+  if ($count -eq 0) { throw 'Roya Jordan news articles could not be read.' }
+}
+
+function ConvertFrom-GoogleNewsFeed {
+  param([string]$Content, [string]$Source, [string]$PublisherHost)
+  [xml]$feed = $Content
+  if (-not $feed.SelectSingleNode('/rss/channel')) { throw 'Google News returned an invalid RSS feed.' }
+  $items = @($feed.SelectNodes('/rss/channel/item'))
+  $count = 0
+  foreach ($item in $items) {
+    $publisher = $item.SelectSingleNode('source')
+    $title = $item.SelectSingleNode('title')
+    $link = $item.SelectSingleNode('link')
+    $date = $item.SelectSingleNode('pubDate')
+    if (-not $publisher -or -not $title -or -not $link) { continue }
+    $publisherUri = $null
+    $articleUri = $null
+    if (-not [uri]::TryCreate($publisher.GetAttribute('url'), [UriKind]::Absolute, [ref]$publisherUri) -or
+        $publisherUri.Scheme -notin @('http', 'https') -or
+        $publisherUri.Host -notin @($PublisherHost, "www.$PublisherHost")) { continue }
+    if (-not [uri]::TryCreate($link.InnerText, [UriKind]::Absolute, [ref]$articleUri) -or
+        $articleUri.Scheme -ne 'https' -or $articleUri.Host -ne 'news.google.com' -or
+        -not $articleUri.AbsolutePath.StartsWith('/rss/articles/')) { continue }
+    $headline = [regex]::Replace($title.InnerText, '\s+-\s+' + [regex]::Escape($publisher.InnerText) + '$', '').Trim()
+    if (-not $headline -or ($PublisherHost -eq 'jordantimes.com' -and $headline -eq 'Local')) { continue }
+    $count++
+    [pscustomobject]@{
+      title = $headline; url = $articleUri.AbsoluteUri; source = "$Source via Google News"
+      published = if ($date) { [string]$date.InnerText } else { '' }
+      summary = ''; topic = ''; image = ''; imageCredit = ''
+    }
+  }
+  if ($items.Count -gt 0 -and $count -eq 0) { throw "Google News returned no verified $Source articles." }
+}
+
 function Get-NewsFeed {
   param([string]$Feed)
   $feeds = @{
@@ -1362,6 +1670,17 @@ function Get-NewsFeed {
     'npr-politics' = @{ Url = 'https://feeds.npr.org/1014/rss.xml'; Source = 'NPR' }
     'rt' = @{ Url = 'https://www.rt.com/rss/'; Source = 'RT' }
     'jordan-news' = @{ Url = 'https://www.jordannews.jo/rss'; Source = 'Jordan News' }
+    'roya-jordan' = @{ Url = 'https://en.royanews.tv/section/1'; Source = 'Roya News' }
+    'bbc-world' = @{ Url = 'https://feeds.bbci.co.uk/news/world/rss.xml'; Source = 'BBC News' }
+    'bbc-middle-east' = @{ Url = 'https://feeds.bbci.co.uk/news/world/middle_east/rss.xml'; Source = 'BBC News' }
+    'bbc-business' = @{ Url = 'https://feeds.bbci.co.uk/news/business/rss.xml'; Source = 'BBC News' }
+    'ft-world' = @{ Url = 'https://www.ft.com/world?format=rss'; Source = 'Financial Times' }
+    'ft-business' = @{ Url = 'https://www.ft.com/companies?format=rss'; Source = 'Financial Times' }
+    'reuters' = @{ Url = 'https://news.google.com/rss/search?q=when%3A7d+site%3Areuters.com&ceid=US%3Aen&hl=en-US&gl=US'; Source = 'Reuters'; PublisherHost = 'reuters.com' }
+    'jordan-times' = @{ Url = 'https://news.google.com/rss/search?q=when%3A7d+site%3Ajordantimes.com%2Fnews%2Flocal&ceid=US%3Aen&hl=en-US&gl=US'; Source = 'Jordan Times'; PublisherHost = 'jordantimes.com' }
+    'petra' = @{ Url = 'https://news.google.com/rss/search?q=when%3A7d+site%3Apetra.gov.jo%2Fen&ceid=US%3Aen&hl=en-US&gl=US'; Source = 'Petra'; PublisherHost = 'petra.gov.jo' }
+    'al-ghad' = @{ Url = 'https://alghad.com/rss'; Source = 'Al Ghad' }
+    '7iber' = @{ Url = 'https://www.7iber.com/feed/'; Source = '7iber' }
   }
   if (-not $feeds.ContainsKey($Feed)) { throw 'Choose a supported news feed.' }
   $key = "feed:$Feed"
@@ -1369,7 +1688,18 @@ function Get-NewsFeed {
   if ($cached -and $cached.Expires -gt [DateTime]::UtcNow) { return $cached.Articles }
   $config = $feeds[$Feed]
   $response = Invoke-WebRequest -Method Get -Uri $config.Url -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
-  $articles = @(ConvertFrom-RssFeed -Content $response.Content -Topic '' -Source $config.Source -Max 100)
+  if ($Feed -eq 'roya-jordan') {
+    $articles = @(ConvertFrom-RoyaJordanNews ([string]$response.Content))
+  } elseif ($config.PublisherHost) {
+    $articles = @(ConvertFrom-GoogleNewsFeed -Content ([string]$response.Content) -Source $config.Source -PublisherHost $config.PublisherHost)
+  } else {
+    $articles = @(ConvertFrom-RssFeed -Content $response.Content -Topic '' -Source $config.Source -Max 100)
+    if ($Feed -eq 'al-ghad') {
+      $articles = @($articles | Where-Object { $_.url -match '^https://alghad\.com/Section-199/' })
+    } elseif ($Feed -eq '7iber') {
+      $articles = @($articles | Where-Object { "$($_.title) $($_.summary)" -match '\u0627\u0644[\u0623\u0627]\u0631\u062f\u0646|\u0639\u0645\u0651?\u0627\u0646' })
+    }
+  }
   $script:BriefingCache[$key] = @{ Articles = $articles; Expires = [DateTime]::UtcNow.AddMinutes(10) }
   return $articles
 }
@@ -1668,7 +1998,7 @@ function Invoke-Request {
   }
   if ($path -eq '/api/events') {
     try {
-      $result = Get-JordanEvents ($request.QueryString['refresh'] -eq '1')
+      $result = Get-JordanEvents -Force ($request.QueryString['refresh'] -eq '1') -Source ([string]$request.QueryString['source'])
       Write-JsonResponse $Context 200 @{ events = @($result.events); unavailable = @($result.unavailable) }
     } catch { Send-RouteError $Context $_.Exception.Message }
     return
