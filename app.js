@@ -57,7 +57,6 @@ let connectionStatus = {
 };
 let selectedProvider = localStorage.getItem('daybook-selected-provider') || 'google';
 let selectedOverviewTopic = 'for-you';
-let selectedBriefingTopic = 'for-you';
 let eventsData = null;
 let eventSourceResults = new Map();
 let eventsLoading = false;
@@ -511,11 +510,12 @@ document.getElementById('perigon-disconnect').addEventListener('click', async ()
   }
 });
 
-async function requestBriefing(feed) {
+async function requestBriefing(feed, force = false) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
-    const result = await requestJson(`/api/briefing?feed=${encodeURIComponent(feed)}`, { signal: controller.signal });
+    const refresh = force ? '&refresh=1' : '';
+    const result = await requestJson(`/api/briefing?feed=${encodeURIComponent(feed)}${refresh}`, { signal: controller.signal });
     if (!Array.isArray(result.articles)) throw new Error('The news feed returned an invalid response.');
     return result;
   } catch (error) {
@@ -528,7 +528,7 @@ async function requestBriefing(feed) {
 
 const briefingSnapshots = createBriefingSnapshotLoader(requestBriefing);
 
-async function loadBriefing(topic, container, buttonSelector, currentButton, labelId, silent = false) {
+async function loadBriefing(topic, container, buttonSelector, currentButton, silent = false, snapshotPromise) {
   const isCurrent = startRequest(container);
   if (currentButton) {
     document.querySelectorAll(buttonSelector).forEach(button => {
@@ -538,30 +538,25 @@ async function loadBriefing(topic, container, buttonSelector, currentButton, lab
     });
   }
   if (!silent) setLoading(container, `Loading ${topicLabels[topic]} headlines…`);
-  if (labelId) {
-    document.getElementById(labelId).textContent = `${topicLabels[topic].toUpperCase()} HEADLINES`;
-    document.getElementById('briefing-source').textContent = 'Multiple sources';
-  }
+  const topicRefresh = container.id === 'overview-news' ? document.getElementById('refresh-topic') : null;
+  if (topicRefresh) topicRefresh.firstChild.textContent = `Refresh ${topicLabels[topic]} `;
   try {
-    const snapshot = await briefingSnapshots.get();
+    const snapshot = await (snapshotPromise || briefingSnapshots.get());
     if (!isCurrent()) return;
     const { articles, unavailable } = selectBriefing(snapshot, topic);
-    const emptyMessage = topic === 'for-you' ? 'No matching recent headlines were found. Try another topic.' : 'No other matching headlines were found. Stories in For you are excluded.';
+    const emptyMessage = topic === 'for-you' ? 'No matching recent headlines were found. Try another topic.' : 'No other matching headlines were found. Stories already shown in other categories are excluded.';
     renderNews(container, articles, emptyMessage);
     if (unavailable.length) container.append(makeElement('p', 'inline-error-text', `Some feeds could not be loaded: ${unavailable.join(', ')}. Refresh to try again.`));
   } catch (error) {
     if (!isCurrent()) return;
     if (silent && container.querySelector('.news-item')) return;
-    setError(container, 'Headlines', error, () => loadBriefing(topic, container, buttonSelector, currentButton, labelId));
+    setError(container, 'Headlines', error, () => loadBriefing(topic, container, buttonSelector, currentButton));
   }
+}
 
-  function refreshNewsViews(silent = false) {
-    briefingSnapshots.refresh();
-    return Promise.all([
-      loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector(`[data-overview-topic="${selectedOverviewTopic}"]`), undefined, silent),
-      loadBriefing(selectedBriefingTopic, document.getElementById('briefing-news'), '[data-briefing-topic]', document.querySelector(`[data-briefing-topic="${selectedBriefingTopic}"]`), 'briefing-label', silent)
-    ]);
-  }
+function refreshNewsViews(silent = false, force = false) {
+  briefingSnapshots.refresh(force);
+  return loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector(`[data-overview-topic="${selectedOverviewTopic}"]`), silent);
 }
 
 function weatherDescription(code) {
@@ -1211,7 +1206,6 @@ function showPage(name) {
     renderMailboxState();
     loadMailbox(selectedProvider, document.getElementById('all-emails'));
   }
-  if (name === 'briefing') loadBriefing(selectedBriefingTopic, document.getElementById('briefing-news'), '[data-briefing-topic]', null, 'briefing-label');
   if (name === 'events') {
     selectedEventDay = jordanToday();
     eventsMonth = selectedEventDay.slice(0, 7);
@@ -1240,10 +1234,6 @@ document.querySelectorAll('[data-overview-topic]').forEach(button => button.addE
   selectedOverviewTopic = button.dataset.overviewTopic;
   loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', button);
 }));
-document.querySelectorAll('[data-briefing-topic]').forEach(button => button.addEventListener('click', () => {
-  selectedBriefingTopic = button.dataset.briefingTopic;
-  loadBriefing(selectedBriefingTopic, document.getElementById('briefing-news'), '[data-briefing-topic]', button, 'briefing-label');
-}));
 document.querySelectorAll('[data-provider-select]').forEach(button => button.addEventListener('click', () => {
   if (button.dataset.providerSelect !== selectedProvider) clearMailSelection();
   selectedProvider = button.dataset.providerSelect;
@@ -1259,12 +1249,19 @@ document.querySelectorAll('[data-provider-select]').forEach(button => button.add
 
 document.getElementById('refresh-brief').addEventListener('click', async () => {
   await Promise.all([
-    refreshNewsViews(),
+    refreshNewsViews(false, true),
     loadWeather(),
     loadOverviewMail(true)
   ]);
 });
-document.getElementById('refresh-news').addEventListener('click', () => refreshNewsViews());
+document.getElementById('refresh-topic').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const refresh = briefingSnapshots.refreshTopic(selectedOverviewTopic);
+    await loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector(`[data-overview-topic="${selectedOverviewTopic}"]`), false, refresh);
+  } finally { button.disabled = false; }
+});
 document.getElementById('refresh-events').addEventListener('click', () => loadEvents(true));
 document.getElementById('refresh-perigon-events').addEventListener('click', () => loadInstagramEvents());
 document.getElementById('events-all').addEventListener('click', () => {

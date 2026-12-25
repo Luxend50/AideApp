@@ -177,17 +177,19 @@ test('more stories place loaded images first while preserving order within each 
   assert.deepEqual(arrangeNewsForDisplay(entries).remaining, [entries[6], entries[1], entries[4], entries[5], entries[7]]);
 });
 
+const FRESH = new Date(Date.now() - 3600e3).toISOString();
+
 test('personal brief balances topics, deduplicates and fills gaps', () => {
-  const a = { url: 'https://example.test/a' };
-  const b = { url: 'https://example.test/b' };
-  const c = { url: 'https://example.test/c' };
-  const d = { url: 'https://example.test/d' };
+  const a = { url: 'https://example.test/a', published: FRESH };
+  const b = { url: 'https://example.test/b', published: FRESH };
+  const c = { url: 'https://example.test/c', published: FRESH };
+  const d = { url: 'https://example.test/d', published: FRESH };
   assert.deepEqual(mergeBriefing([[a, c], [a, d], [], [b]], 3), [a, d, b]);
   assert.deepEqual(mergeBriefing([[], [a, b]], 9), [a, b]);
 });
 
 test('brief favors less represented sources without losing topic balance', () => {
-  const article = (url, source) => ({ url, source });
+  const article = (url, source) => ({ url, source, published: FRESH });
   const groups = [
     [article('a', 'France 24'), article('b', 'Al Jazeera')],
     [article('c', 'France 24'), article('d', 'NPR')],
@@ -197,22 +199,41 @@ test('brief favors less represented sources without losing topic balance', () =>
   assert.deepEqual(mergeBriefing([groups[0]], 2).map(item => item.source), ['France 24', 'Al Jazeera']);
 });
 
+test('brief only includes stories from the last 24 hours', () => {
+  const now = Date.parse('2026-12-24T12:00:00Z');
+  const article = (id, published, source = 'A') => ({ title: `Story ${id}`, url: `https://example.test/${id}`, published, source });
+  const older = article('older', '2026-12-23T11:59:59Z');
+  const unknown = article('unknown', '');
+  const future = article('future', '2026-12-24T13:00:01Z');
+  const recent = article('recent', '2026-12-24T10:00:00Z');
+  const boundary = article('boundary', '2026-12-23T12:00:00Z', 'B');
+  assert.deepEqual(mergeBriefing([[older, unknown, future], [recent, boundary]], 2, [], now), [recent, boundary]);
+  assert.deepEqual(mergeBriefing([[older, unknown, future], [recent, boundary]], 5, [], now), [recent, boundary]);
+});
+
+test('a recent duplicate takes precedence over an older copy', () => {
+  const now = Date.parse('2026-12-24T12:00:00Z');
+  const older = { title: 'Jordan signs renewable energy agreement with France', url: 'https://a.test/1', published: '2026-12-20T12:00:00Z' };
+  const recent = { title: 'France and Jordan sign renewable energy agreement', url: 'https://b.test/1', published: '2026-12-24T10:00:00Z' };
+  assert.deepEqual(mergeBriefing([[older], [recent]], 9, [], now), [recent]);
+});
+
 test('brief removes close headlines across sources but keeps distinct related stories', () => {
-  const first = { title: 'Jordan signs renewable energy agreement with France', url: 'https://a.test/1', source: 'A' };
-  const duplicate = { title: 'France and Jordan sign renewable energy agreement', url: 'https://b.test/1', source: 'B' };
-  const distinct = { title: 'Jordan signs trade agreement with France', url: 'https://b.test/2', source: 'B' };
-  const exact = { title: '  JORDAN signs renewable energy agreement with France ', url: 'https://c.test/1', source: 'C' };
+  const first = { title: 'Jordan signs renewable energy agreement with France', url: 'https://a.test/1', published: FRESH, source: 'A' };
+  const duplicate = { title: 'France and Jordan sign renewable energy agreement', url: 'https://b.test/1', published: FRESH, source: 'B' };
+  const distinct = { title: 'Jordan signs trade agreement with France', url: 'https://b.test/2', published: FRESH, source: 'B' };
+  const exact = { title: '  JORDAN signs renewable energy agreement with France ', url: 'https://c.test/1', published: FRESH, source: 'C' };
   assert.deepEqual(mergeBriefing([[first, duplicate, distinct, exact]], 3), [first, distinct]);
 });
 
 test('brief filters differently worded reports of the same meeting', () => {
   const bbc = {
     title: 'No immediate plan for further military action in Iran, says Trump after Eisenkot meeting',
-    url: 'https://bbc.test/1', source: 'BBC News'
+    url: 'https://bbc.test/1', published: FRESH, source: 'BBC News'
   };
   const france = {
     title: "Trump has 'no immediate plan' for new strikes on Iran after meeting Eisenkot",
-    url: 'https://france.test/1', source: 'France 24'
+    url: 'https://france.test/1', published: FRESH, source: 'France 24'
   };
   assert.deepEqual(mergeBriefing([[bbc], [france]]), [bbc]);
   assert.deepEqual(mergeBriefing([[france], [bbc]]), [france]);
@@ -220,13 +241,13 @@ test('brief filters differently worded reports of the same meeting', () => {
 });
 
 test('similar headlines about different named places remain separate', () => {
-  const iran = { title: "Trump has 'no immediate plan' for new strikes on Iran after meeting Eisenkot", url: 'https://a.test/1' };
-  const gaza = { title: "Trump has 'no immediate plan' for new strikes on Gaza after meeting Eisenkot", url: 'https://b.test/1' };
+  const iran = { title: "Trump has 'no immediate plan' for new strikes on Iran after meeting Eisenkot", url: 'https://a.test/1', published: FRESH };
+  const gaza = { title: "Trump has 'no immediate plan' for new strikes on Gaza after meeting Eisenkot", url: 'https://b.test/1', published: FRESH };
   assert.deepEqual(mergeBriefing([[iran, gaza]]), [iran, gaza]);
 });
 
 test('similarity keeps headlines with different numbers or opposing claims', () => {
-  const article = (title, id) => ({ title, url: `https://example.test/${id}` });
+  const article = (title, id) => ({ title, url: `https://example.test/${id}`, published: FRESH });
   const headlines = [
     article('Jordan signs 2026 renewable energy agreement with France', 1),
     article('Jordan signs 2027 renewable energy agreement with France', 2),
@@ -237,9 +258,9 @@ test('similarity keeps headlines with different numbers or opposing claims', () 
 });
 
 test('similarity handles Arabic headlines without hiding short unrelated headlines', () => {
-  const first = { title: 'الأردن يوقع اتفاقية تعاون في الطاقة مع فرنسا', url: 'https://a.test/1' };
-  const duplicate = { title: 'فرنسا: الأردن يوقع اتفاقية تعاون الطاقة', url: 'https://b.test/1' };
-  const short = { title: 'الأردن وفرنسا', url: 'https://c.test/1' };
+  const first = { title: 'الأردن يوقع اتفاقية تعاون في الطاقة مع فرنسا', url: 'https://a.test/1', published: FRESH };
+  const duplicate = { title: 'فرنسا: الأردن يوقع اتفاقية تعاون الطاقة', url: 'https://b.test/1', published: FRESH };
+  const short = { title: 'الأردن وفرنسا', url: 'https://c.test/1', published: FRESH };
   assert.deepEqual(mergeBriefing([[first, duplicate, short]]), [first, short]);
 });
 
@@ -253,13 +274,13 @@ test('topic filters include relevant headlines and reject unrelated ones', () =>
 
 test('Roya Jordan headlines are available in the Jordan topic', () => {
   const feed = NEWS_FEEDS.find(item => item.id === 'roya-jordan');
-  const articles = [{ title: 'Jordan update', url: 'https://en.royanews.tv/news/123' }];
+  const articles = [{ title: 'Jordan update', url: 'https://en.royanews.tv/news/123', published: FRESH }];
   assert.deepEqual(articlesForTopic(feed, articles, 'jordan'), articles);
   assert.deepEqual(articlesForTopic(feed, articles, 'world'), []);
 });
 
 test('new news sources are available in the intended topics', () => {
-  for (const id of ['jordan-times', 'al-ghad', '7iber', 'petra']) {
+  for (const id of ['jordan-times', 'al-ghad', '7iber', 'petra', 'al-mamlaka', 'al-rai', 'ad-dustour', 'khaberni', 'jordan-zad', 'ammon-news', 'al-wakaai', 'nabaa-jordan', 'saraya-news']) {
     const feed = NEWS_FEEDS.find(item => item.id === id);
     assert.equal(articlesForTopic(feed, [{ title: 'Local story' }], 'jordan').length, 1, id);
     assert.equal(articlesForTopic(feed, [{ title: 'Local story' }], 'world').length, 0, id);
@@ -269,16 +290,21 @@ test('new news sources are available in the intended topics', () => {
     assert.equal(articlesForTopic(feed, [{ title: 'Jordan update' }], 'jordan').length, 1, id);
     assert.equal(articlesForTopic(feed, [{ title: 'Unrelated story' }], 'jordan').length, 0, id);
   }
+  for (const id of ['tehran-times', 'irna', 'mehr']) {
+    const feed = NEWS_FEEDS.find(item => item.id === id);
+    assert.equal(articlesForTopic(feed, [{ title: 'Domestic story' }], 'iran').length, 1, id);
+    assert.equal(articlesForTopic(feed, [{ title: 'Domestic story' }], 'world').length, 0, id);
+  }
   for (const id of ['bbc-business', 'ft-business']) {
     assert.equal(articlesForTopic(NEWS_FEEDS.find(item => item.id === id), [{ title: 'Markets' }], 'explore').length, 1, id);
   }
 });
 
 test('topic tabs exclude For you headlines before filling the result limit', () => {
-  const selected = { title: 'Iran headline', url: 'https://example.test/story?utm_source=feed' };
-  const other = Array.from({ length: 16 }, (_, i) => ({ title: `Other ${i}`, url: `https://example.test/${i}` }));
-  const sameUrl = { title: 'Different title', url: 'https://example.test/story#section' };
-  const sameTitle = { title: '  IRAN   headline ', url: 'https://another.test/story' };
+  const selected = { title: 'Iran headline', url: 'https://example.test/story?utm_source=feed', published: FRESH };
+  const other = Array.from({ length: 16 }, (_, i) => ({ title: `Other ${i}`, url: `https://example.test/${i}`, published: FRESH }));
+  const sameUrl = { title: 'Different title', url: 'https://example.test/story#section', published: FRESH };
+  const sameTitle = { title: '  IRAN   headline ', url: 'https://another.test/story', published: FRESH };
   const feed = { id: 'test', label: 'Test', topics: { iran: null } };
   const snapshot = { feeds: [feed], results: [{ status: 'fulfilled', value: { articles: [selected, sameUrl, sameTitle, ...other] } }], forYou: [selected] };
   const result = selectBriefing(snapshot, 'iran');
@@ -287,35 +313,134 @@ test('topic tabs exclude For you headlines before filling the result limit', () 
 });
 
 test('topic tabs filter similar For you stories before filling the limit', () => {
-  const selected = { title: 'Jordan signs renewable energy agreement with France', url: 'https://a.test/1' };
-  const duplicate = { title: 'France and Jordan sign renewable energy agreement', url: 'https://b.test/1' };
-  const others = Array.from({ length: 16 }, (_, i) => ({ title: `Other ${i}`, url: `https://example.test/${i}` }));
+  const selected = { title: 'Jordan signs renewable energy agreement with France', url: 'https://a.test/1', published: FRESH };
+  const duplicate = { title: 'France and Jordan sign renewable energy agreement', url: 'https://b.test/1', published: FRESH };
+  const others = Array.from({ length: 16 }, (_, i) => ({ title: `Other ${i}`, url: `https://example.test/${i}`, published: FRESH }));
   const feed = { id: 'test', label: 'Test', topics: { jordan: null } };
   const snapshot = { feeds: [feed], results: [{ status: 'fulfilled', value: { articles: [duplicate, ...others] } }], forYou: [selected] };
   assert.deepEqual(selectBriefing(snapshot, 'jordan').articles, others.slice(0, 15));
+});
+
+test('topic tabs share a deterministic deduplicated selection across all categories', () => {
+  const shared = { title: 'Iran signs renewable energy agreement with France', url: 'https://a.test/shared?utm_source=feed', published: FRESH };
+  const sameUrl = { title: 'A different headline', url: 'https://a.test/shared#section', published: FRESH };
+  const similar = { title: 'France and Iran sign renewable energy agreement', url: 'https://b.test/similar', published: FRESH };
+  const unique = { title: 'Another regional update', url: 'https://b.test/unique', published: FRESH };
+  const feed = { id: 'test', label: 'Test', topics: { iran: null, 'middle-east': null, world: null } };
+  const snapshot = { feeds: [feed], results: [{ status: 'fulfilled', value: { articles: [shared, sameUrl, similar, unique] } }], forYou: [] };
+  assert.deepEqual(selectBriefing(snapshot, 'world').articles, []);
+  assert.deepEqual(selectBriefing(snapshot, 'iran').articles, [shared, unique]);
+  assert.deepEqual(selectBriefing(snapshot, 'middle-east').articles, []);
+  assert.deepEqual(selectBriefing(snapshot, 'world').articles, []);
+});
+
+test('articles outside an earlier topic limit remain eligible for later topics', () => {
+  const articles = Array.from({ length: 17 }, (_, i) => ({ title: `Headline ${i}`, url: `https://example.test/${i}`, published: FRESH }));
+  const feed = { id: 'test', label: 'Test', topics: { iran: null, world: null } };
+  const snapshot = { feeds: [feed], results: [{ status: 'fulfilled', value: { articles } }], forYou: [] };
+  assert.deepEqual(selectBriefing(snapshot, 'iran').articles, articles.slice(0, 15));
+  assert.deepEqual(selectBriefing(snapshot, 'world').articles, articles.slice(15));
+});
+
+test('topic selection uses the snapshot time to keep recent selection stable', () => {
+  const selectedAt = Date.parse('2026-12-24T12:00:00Z');
+  const older = { title: 'Older story', url: 'https://example.test/older', published: '2026-12-23T11:00:00Z' };
+  const recent = { title: 'Recent story', url: 'https://example.test/recent', published: '2026-12-24T11:00:00Z' };
+  const feed = { id: 'test', label: 'Test', topics: { world: null } };
+  const snapshot = { feeds: [feed], results: [{ status: 'fulfilled', value: { articles: [older, recent] } }], forYou: [], selectedAt };
+  assert.deepEqual(selectBriefing(snapshot, 'world').articles, [recent]);
 });
 
 test('both views share a snapshot and failed refresh preserves the selection', async () => {
   const feeds = [{ id: 'one', label: 'One', topics: { world: null } }];
   let calls = 0;
   let fail = false;
-  const loader = createBriefingSnapshotLoader(async () => {
+  const forceFlags = [];
+  const loader = createBriefingSnapshotLoader(async (_id, force) => {
     calls++;
+    forceFlags.push(force);
     if (fail) throw new Error('offline');
-    return { articles: [{ title: `Story ${calls}`, url: `https://example.test/${calls}` }] };
+    return { articles: [{ title: `Story ${calls}`, url: `https://example.test/${calls}`, published: FRESH }] };
   }, feeds);
   const first = loader.get();
   assert.equal(loader.get(), first);
   const snapshot = await first;
   assert.deepEqual(selectBriefing(snapshot, 'world').articles, []);
   assert.equal(calls, 1);
+  assert.equal(forceFlags[0], false);
   fail = true;
-  await assert.rejects(loader.refresh(), /offline/);
+  await assert.rejects(loader.refresh(true), /offline/);
   assert.equal(await loader.get(), snapshot);
   fail = false;
   const updated = await loader.refresh();
+  assert.equal(forceFlags[1], true);
+  assert.equal(forceFlags[2], false);
   assert.notEqual(updated, snapshot);
   assert.equal(selectBriefing(updated, 'for-you').articles[0].title, 'Story 3');
+});
+
+test('topic refresh fetches only relevant feeds and retains other results', async () => {
+  const feeds = [
+    { id: 'iran', label: 'Iran', topics: { iran: null } },
+    { id: 'shared', label: 'Shared', topics: { iran: null, world: null } },
+    { id: 'world', label: 'World', topics: { world: null } }
+  ];
+  const calls = [];
+  const loader = createBriefingSnapshotLoader(async (id, force) => {
+    calls.push({ id, force });
+    return { articles: [{ title: `${id} ${calls.length}`, url: `https://example.test/${id}/${calls.length}`, published: FRESH }] };
+  }, feeds);
+  const initial = await loader.get();
+  calls.length = 0;
+  const updated = await loader.refreshTopic('iran');
+  assert.deepEqual(calls, [{ id: 'iran', force: true }, { id: 'shared', force: true }]);
+  assert.notEqual(updated.results[0], initial.results[0]);
+  assert.notEqual(updated.results[1], initial.results[1]);
+  assert.equal(updated.results[2], initial.results[2]);
+  assert.equal(await loader.get(), updated);
+
+  calls.length = 0;
+  await loader.refreshTopic('for-you');
+  assert.deepEqual(calls, feeds.map(({ id }) => ({ id, force: true })));
+});
+
+test('failed topic refresh keeps the last snapshot and reports the failure', async () => {
+  const feeds = [
+    { id: 'iran', label: 'Iran', topics: { iran: null } },
+    { id: 'world', label: 'World', topics: { world: null } }
+  ];
+  let fail = false;
+  const loader = createBriefingSnapshotLoader(async id => {
+    if (fail && id === 'iran') throw new Error('Iran feed unavailable');
+    return { articles: [] };
+  }, feeds);
+  const initial = await loader.get();
+  fail = true;
+  await assert.rejects(loader.refreshTopic('iran'), /Iran feed unavailable/);
+  assert.equal(await loader.get(), initial);
+});
+
+test('overlapping topic refreshes retain both sets of updates', async () => {
+  const feeds = [
+    { id: 'iran', label: 'Iran', topics: { iran: null } },
+    { id: 'world', label: 'World', topics: { world: null } }
+  ];
+  const pending = new Map();
+  const loader = createBriefingSnapshotLoader((id, force) => {
+    if (!force) return Promise.resolve({ articles: [] });
+    return new Promise(resolve => pending.set(id, resolve));
+  }, feeds);
+  await loader.get();
+  const first = loader.refreshTopic('iran');
+  const second = loader.refreshTopic('world');
+  await new Promise(resolve => setImmediate(resolve));
+  pending.get('world')({ articles: [{ title: 'World', url: 'https://example.test/world', published: FRESH }] });
+  pending.get('iran')({ articles: [{ title: 'Iran', url: 'https://example.test/iran', published: FRESH }] });
+  await first;
+  const updated = await second;
+  assert.equal(updated.results[0].value.articles[0].title, 'Iran');
+  assert.equal(updated.results[1].value.articles[0].title, 'World');
+  assert.equal(await loader.get(), updated);
 });
 
 test('news feed requests leave browser connections available to other views', async () => {

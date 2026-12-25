@@ -38,7 +38,11 @@ if ($CheckOnly) { return }
 
 Add-Type -AssemblyName System.Security
 Add-Type -AssemblyName System.Net.Http
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$securityProtocols = [Net.SecurityProtocolType]::Tls12
+if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains 'Tls13') {
+  $securityProtocols = $securityProtocols -bor [Enum]::Parse([Net.SecurityProtocolType], 'Tls13')
+}
+[Net.ServicePointManager]::SecurityProtocol = $securityProtocols
 [Net.ServicePointManager]::DefaultConnectionLimit = 32
 $script:Http = New-Object System.Net.Http.HttpClient
 $script:Http.Timeout = [TimeSpan]::FromSeconds(30)
@@ -1655,7 +1659,7 @@ function ConvertFrom-GoogleNewsFeed {
 }
 
 function Get-NewsFeed {
-  param([string]$Feed)
+  param([string]$Feed, [switch]$Force)
   $feeds = @{
     'france-world' = @{ Url = 'https://www.france24.com/en/rss'; Source = 'France 24' }
     'france-middle-east' = @{ Url = 'https://www.france24.com/en/middle-east/rss'; Source = 'France 24' }
@@ -1679,13 +1683,25 @@ function Get-NewsFeed {
     'reuters' = @{ Url = 'https://news.google.com/rss/search?q=when%3A7d+site%3Areuters.com&ceid=US%3Aen&hl=en-US&gl=US'; Source = 'Reuters'; PublisherHost = 'reuters.com' }
     'jordan-times' = @{ Url = 'https://news.google.com/rss/search?q=when%3A7d+site%3Ajordantimes.com%2Fnews%2Flocal&ceid=US%3Aen&hl=en-US&gl=US'; Source = 'Jordan Times'; PublisherHost = 'jordantimes.com' }
     'petra' = @{ Url = 'https://news.google.com/rss/search?q=when%3A7d+site%3Apetra.gov.jo%2Fen&ceid=US%3Aen&hl=en-US&gl=US'; Source = 'Petra'; PublisherHost = 'petra.gov.jo' }
+    'al-mamlaka' = @{ Url = 'https://news.google.com/rss/search?q=when%3A1d+site%3Aalmamlakatv.com&hl=ar&gl=JO&ceid=JO%3Aar'; Source = 'Al Mamlaka'; PublisherHost = 'almamlakatv.com' }
+    'al-rai' = @{ Url = 'https://news.google.com/rss/search?q=when%3A1d+site%3Aalrai.com&hl=ar&gl=JO&ceid=JO%3Aar'; Source = 'Al Rai'; PublisherHost = 'alrai.com' }
+    'ad-dustour' = @{ Url = 'https://news.google.com/rss/search?q=when%3A1d+site%3Aaddustour.com&hl=ar&gl=JO&ceid=JO%3Aar'; Source = 'Ad-Dustour'; PublisherHost = 'addustour.com' }
+    'khaberni' = @{ Url = 'https://news.google.com/rss/search?q=when%3A1d+site%3Akhaberni.com&hl=ar&gl=JO&ceid=JO%3Aar'; Source = 'Khaberni'; PublisherHost = 'khaberni.com' }
+    'jordan-zad' = @{ Url = 'https://news.google.com/rss/search?q=when%3A1d+site%3Ajordanzad.com&hl=ar&gl=JO&ceid=JO%3Aar'; Source = 'Jordan Zad'; PublisherHost = 'jordanzad.com' }
+    'ammon-news' = @{ Url = 'https://news.google.com/rss/search?q=when%3A1d+site%3Aammonnews.net&hl=ar&gl=JO&ceid=JO%3Aar'; Source = 'Ammon News'; PublisherHost = 'ammonnews.net' }
+    'al-wakaai' = @{ Url = 'https://news.google.com/rss/search?q=when%3A1d+site%3Aalwakaai.com&hl=ar&gl=JO&ceid=JO%3Aar'; Source = 'Al Wakaai'; PublisherHost = 'alwakaai.com' }
+    'nabaa-jordan' = @{ Url = 'https://news.google.com/rss/search?q=when%3A1d+site%3Anabaajordan.com&hl=ar&gl=JO&ceid=JO%3Aar'; Source = 'Nabaa Jordan'; PublisherHost = 'nabaajordan.com' }
+    'saraya-news' = @{ Url = 'https://news.google.com/rss/search?q=when%3A1d+site%3Asarayanews.com&hl=ar&gl=JO&ceid=JO%3Aar'; Source = 'Saraya News'; PublisherHost = 'sarayanews.com' }
     'al-ghad' = @{ Url = 'https://alghad.com/rss'; Source = 'Al Ghad' }
     '7iber' = @{ Url = 'https://www.7iber.com/feed/'; Source = '7iber' }
+    'tehran-times' = @{ Url = 'https://www.tehrantimes.com/rss'; Source = 'Tehran Times' }
+    'irna' = @{ Url = 'https://en.irna.ir/rss'; Source = 'IRNA' }
+    'mehr' = @{ Url = 'https://en.mehrnews.com/rss'; Source = 'Mehr News Agency' }
   }
   if (-not $feeds.ContainsKey($Feed)) { throw 'Choose a supported news feed.' }
   $key = "feed:$Feed"
   $cached = $script:BriefingCache[$key]
-  if ($cached -and $cached.Expires -gt [DateTime]::UtcNow) { return $cached.Articles }
+  if (-not $Force -and $cached -and $cached.Expires -gt [DateTime]::UtcNow) { return $cached.Articles }
   $config = $feeds[$Feed]
   $response = Invoke-WebRequest -Method Get -Uri $config.Url -UseBasicParsing -TimeoutSec 30 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
   if ($Feed -eq 'roya-jordan') {
@@ -1985,7 +2001,7 @@ function Invoke-Request {
     try {
       $feed = [string]$request.QueryString['feed']
       if ($feed) {
-        $articles = @(Get-NewsFeed $feed)
+        $articles = @(Get-NewsFeed -Feed $feed -Force:($request.QueryString['refresh'] -eq '1'))
         Write-JsonResponse $Context 200 @{ articles = $articles; feed = $feed }
         return
       }
