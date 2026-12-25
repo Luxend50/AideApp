@@ -554,14 +554,43 @@ Assert-Equal 'Google News rejects malformed feeds' $true $badGoogle
 
 $jordanWord = -join @(0x0627, 0x0644, 0x0623, 0x0631, 0x062f, 0x0646 | ForEach-Object { [char]$_ })
 $script:newsTestRss = "<rss><channel><item><title>$jordanWord</title><link>https://alghad.com/Section-199/story</link></item><item><title>Other</title><link>https://alghad.com/Section-180/story</link></item></channel></rss>"
-function Invoke-WebRequest { param($Method, $Uri, [switch]$UseBasicParsing, $TimeoutSec, $Headers) return @{ Content = $script:newsTestRss } }
+function Invoke-WebRequest { param($Method, $Uri, [switch]$UseBasicParsing, $TimeoutSec, $Headers) $script:newsTestRequests++; return @{ Content = $script:newsTestRss } }
 $script:BriefingCache.Clear()
+$script:newsTestRequests = 0
 Assert-Equal 'Al Ghad keeps Jordan section only' 1 @(Get-NewsFeed 'al-ghad').Count
+Assert-Equal 'news feed cache avoids redundant requests' 1 $script:newsTestRequests
+Assert-Equal 'forced news refresh bypasses the cache' 1 @(Get-NewsFeed 'al-ghad' -Force).Count
+Assert-Equal 'forced news refresh requests the source again' 2 $script:newsTestRequests
 Assert-Equal '7iber keeps Jordan keyword matches only' 1 @(Get-NewsFeed '7iber').Count
 Assert-Equal 'BBC feed is registered' 'BBC News' @(Get-NewsFeed 'bbc-world')[0].source
 Assert-Equal 'Financial Times feed is registered' 'Financial Times' @(Get-NewsFeed 'ft-business')[0].source
 $script:newsTestRss = $googleRss
 Assert-Equal 'Reuters feed is registered' 'Reuters via Google News' @(Get-NewsFeed 'reuters')[0].source
+
+$jordanPublishers = @(
+  @{ Id = 'al-mamlaka'; Name = 'Al Mamlaka'; HostName = 'almamlakatv.com' },
+  @{ Id = 'al-rai'; Name = 'Al Rai'; HostName = 'alrai.com' },
+  @{ Id = 'ad-dustour'; Name = 'Ad-Dustour'; HostName = 'addustour.com' },
+  @{ Id = 'khaberni'; Name = 'Khaberni'; HostName = 'khaberni.com' },
+  @{ Id = 'jordan-zad'; Name = 'Jordan Zad'; HostName = 'jordanzad.com' },
+  @{ Id = 'ammon-news'; Name = 'Ammon News'; HostName = 'ammonnews.net' },
+  @{ Id = 'al-wakaai'; Name = 'Al Wakaai'; HostName = 'alwakaai.com' },
+  @{ Id = 'nabaa-jordan'; Name = 'Nabaa Jordan'; HostName = 'nabaajordan.com' },
+  @{ Id = 'saraya-news'; Name = 'Saraya News'; HostName = 'sarayanews.com' }
+)
+function Invoke-WebRequest {
+  param($Method, $Uri, [switch]$UseBasicParsing, $TimeoutSec, $Headers)
+  $script:newsTestUri = $Uri
+  return @{ Content = $script:newsTestRss }
+}
+foreach ($publisher in $jordanPublishers) {
+  $hostName = $publisher.HostName
+  $script:newsTestRss = "<rss><channel><item><title>Headline - Publisher</title><link>https://news.google.com/rss/articles/123</link><source url='https://www.$hostName'>Publisher</source></item><item><title>Other - Other</title><link>https://news.google.com/rss/articles/456</link><source url='https://other.example'>Other</source></item></channel></rss>"
+  $articles = @(Get-NewsFeed $publisher.Id -Force)
+  Assert-Equal "$($publisher.Id) verifies publisher" 1 $articles.Count
+  Assert-Equal "$($publisher.Id) attributes source" "$($publisher.Name) via Google News" $articles[0].source
+  Assert-Equal "$($publisher.Id) queries its own domain" $true ($script:newsTestUri -like "*site%3A$hostName*")
+}
 
 Assert-Equal 'coordinate valid' 40.7 (ConvertTo-Coordinate '40.7' -90 90)
 Assert-Equal 'coordinate out of range' '' (ConvertTo-Coordinate '95' -90 90)

@@ -36,12 +36,24 @@ export const NEWS_FEEDS = [
   { id: 'al-ghad', label: 'Al Ghad', topics: { jordan: null } },
   { id: '7iber', label: '7iber', topics: { jordan: null } },
   { id: 'petra', label: 'Petra via Google News', topics: { jordan: null } },
+  { id: 'al-mamlaka', label: 'Al Mamlaka via Google News', topics: { jordan: null } },
+  { id: 'al-rai', label: 'Al Rai via Google News', topics: { jordan: null } },
+  { id: 'ad-dustour', label: 'Ad-Dustour via Google News', topics: { jordan: null } },
+  { id: 'khaberni', label: 'Khaberni via Google News', topics: { jordan: null } },
+  { id: 'jordan-zad', label: 'Jordan Zad via Google News', topics: { jordan: null } },
+  { id: 'ammon-news', label: 'Ammon News via Google News', topics: { jordan: null } },
+  { id: 'al-wakaai', label: 'Al Wakaai via Google News', topics: { jordan: null } },
+  { id: 'nabaa-jordan', label: 'Nabaa Jordan via Google News', topics: { jordan: null } },
+  { id: 'saraya-news', label: 'Saraya News via Google News', topics: { jordan: null } },
   { id: 'bbc-world', label: 'BBC News world', topics: { world: null, iran, 'middle-east': middleEast, 'us-politics': usPolitics, ukraine, jordan } },
   { id: 'bbc-middle-east', label: 'BBC News Middle East', topics: { 'middle-east': null, iran, jordan } },
   { id: 'bbc-business', label: 'BBC News business', topics: { explore: null } },
   { id: 'reuters', label: 'Reuters via Google News', topics: { world: null, iran, 'middle-east': middleEast, 'us-politics': usPolitics, ukraine, jordan, explore: business } },
   { id: 'ft-world', label: 'Financial Times world', topics: { world: null, iran, 'middle-east': middleEast, 'us-politics': usPolitics, ukraine, jordan } },
-  { id: 'ft-business', label: 'Financial Times business', topics: { explore: null } }
+  { id: 'ft-business', label: 'Financial Times business', topics: { explore: null } },
+  { id: 'tehran-times', label: 'Tehran Times', topics: { iran: null, 'middle-east': middleEast } },
+  { id: 'irna', label: 'IRNA', topics: { iran: null, 'middle-east': middleEast } },
+  { id: 'mehr', label: 'Mehr News Agency', topics: { iran: null, 'middle-east': middleEast } }
 ];
 
 export function articlesForTopic(feed, articles, topic) {
@@ -82,7 +94,7 @@ function similarHeadlines(left, right) {
     (shared >= 6 && similarity >= 0.5 && shared / Math.min(left.words.size, right.words.size) >= 0.7);
 }
 
-export function mergeBriefing(groups, limit = 9, excluded = []) {
+export function mergeBriefing(groups, limit = 9, excluded = [], now = Date.now()) {
   const remaining = groups.map(group => [...group]);
   const items = [];
   const seen = new Set(excluded.flatMap(articleKeys));
@@ -97,27 +109,32 @@ export function mergeBriefing(groups, limit = 9, excluded = []) {
     return keys.some(key => seen.has(key)) || fingerprints.some(other => similarHeadlines(headline, other));
   }
   const counts = new Map();
-  while (items.length < limit) {
-    let added = false;
-    for (const group of remaining) {
-      let choice = -1;
-      let lowest = Infinity;
-      group.forEach((article, index) => {
-        if (!article || !article.url || isDuplicate(article)) return;
-        const count = counts.get(article.source) || 0;
-        if (count < lowest) { choice = index; lowest = count; }
-      });
-      if (choice < 0) continue;
-      const [article] = group.splice(choice, 1);
-      const { keys, headline } = details(article);
-      keys.forEach(key => seen.add(key));
-      fingerprints.push(headline);
-      counts.set(article.source, (counts.get(article.source) || 0) + 1);
-      items.push(article);
-      added = true;
-      if (items.length >= limit) break;
+  {
+    while (items.length < limit) {
+      let added = false;
+      for (const group of remaining) {
+        let choice = -1;
+        let lowest = Infinity;
+        group.forEach((article, index) => {
+          if (!article || !article.url) return;
+          const published = Date.parse(article.published);
+          if (!(published >= now - 24 * 60 * 60 * 1000 && published <= now + 60 * 60 * 1000)) return;
+          if (isDuplicate(article)) return;
+          const count = counts.get(article.source) || 0;
+          if (count < lowest) { choice = index; lowest = count; }
+        });
+        if (choice < 0) continue;
+        const [article] = group.splice(choice, 1);
+        const { keys, headline } = details(article);
+        keys.forEach(key => seen.add(key));
+        fingerprints.push(headline);
+        counts.set(article.source, (counts.get(article.source) || 0) + 1);
+        items.push(article);
+        added = true;
+        if (items.length >= limit) break;
+      }
+      if (!added) break;
     }
-    if (!added) break;
   }
   return items;
 }
@@ -155,25 +172,25 @@ export function createBriefingSnapshotLoader(requestFeed, feeds = NEWS_FEEDS) {
   let active = 0;
   function runQueued() {
     while (active < 4 && queue.length) {
-      const { id, resolve, reject } = queue.shift();
+      const { id, force, resolve, reject } = queue.shift();
       active++;
-      Promise.resolve().then(() => requestFeed(id)).then(resolve, reject).finally(() => {
+      Promise.resolve().then(() => requestFeed(id, force)).then(resolve, reject).finally(() => {
         active--;
         runQueued();
       });
     }
   }
-  function scheduleFeed(id) {
+  function scheduleFeed(id, force) {
     return new Promise((resolve, reject) => {
-      queue.push({ id, resolve, reject });
+      queue.push({ id, force, resolve, reject });
       runQueued();
     });
   }
-  function start() {
-    const next = Promise.allSettled(feeds.map(feed => scheduleFeed(feed.id))).then(results => {
-      if (!results.some(result => result.status === 'fulfilled')) throw results[0].reason;
-      return { feeds, results, forYou: mergeBriefing(topicGroups(feeds, results, BRIEF_TOPICS), 9) };
-    });
+  function makeSnapshot(results) {
+    const selectedAt = Date.now();
+    return { feeds, results, selectedAt, forYou: mergeBriefing(topicGroups(feeds, results, BRIEF_TOPICS), 9, [], selectedAt) };
+  }
+  function track(next) {
     current = next;
     next.then(
       () => { if (current === next) committed = next; },
@@ -181,9 +198,41 @@ export function createBriefingSnapshotLoader(requestFeed, feeds = NEWS_FEEDS) {
     );
     return next;
   }
+  function start(force = false) {
+    return track(Promise.allSettled(feeds.map(feed => scheduleFeed(feed.id, force))).then(results => {
+      if (!results.some(result => result.status === 'fulfilled')) throw results[0].reason;
+      return makeSnapshot(results);
+    }));
+  }
+  function refreshTopic(topic) {
+    if (topic !== 'for-you' && !BRIEF_TOPICS.includes(topic)) {
+      return Promise.reject(new Error('Choose a supported news topic.'));
+    }
+    const topics = topic === 'for-you' ? BRIEF_TOPICS : [topic];
+    const indices = feeds.flatMap((feed, index) =>
+      topics.some(name => Object.hasOwn(feed.topics, name)) ? [index] : []
+    );
+    if (!indices.length) return Promise.reject(new Error('No news feeds are configured for this topic.'));
+    const base = current || start();
+    const updates = Promise.allSettled(indices.map(index => scheduleFeed(feeds[index].id, true)));
+    const next = Promise.all([
+      base.catch(error => {
+        if (committed) return committed;
+        throw error;
+      }),
+      updates
+    ]).then(([snapshot, refreshed]) => {
+      if (!refreshed.some(result => result.status === 'fulfilled')) throw refreshed[0].reason;
+      const results = [...snapshot.results];
+      indices.forEach((index, i) => { results[index] = refreshed[i]; });
+      return makeSnapshot(results);
+    });
+    return track(next);
+  }
   return {
     get: () => current || start(),
-    refresh: () => start()
+    refresh: (force = false) => start(force),
+    refreshTopic
   };
 }
 
@@ -195,5 +244,12 @@ export function selectBriefing(snapshot, topic) {
   if (!relevant.some(({ result }) => result.status === 'fulfilled')) throw relevant[0].result.reason;
   const unavailable = relevant.filter(({ result }) => result.status === 'rejected').map(({ feed }) => feed.label);
   if (topic === 'for-you') return { articles: forYou, unavailable };
-  return { articles: mergeBriefing(topicGroups(feeds, results, topics), 15, forYou), unavailable };
+  const selected = [...forYou];
+  const selectedAt = snapshot.selectedAt ?? Date.now();
+  for (const name of BRIEF_TOPICS) {
+    const articles = mergeBriefing(topicGroups(feeds, results, [name]), 15, selected, selectedAt);
+    if (name === topic) return { articles, unavailable };
+    selected.push(...articles);
+  }
+  throw new Error('Choose a supported news topic.');
 }
