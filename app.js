@@ -8,6 +8,7 @@ import { createLocalMailRead } from './js/local-mail-read.js';
 import { arrangeNewsForDisplay, createBriefingSnapshotLoader, selectBriefing } from './js/news.js';
 import { jordanToday, monthDays, calendarEventsForMonth, loadEventSources, EVENT_SOURCES } from './js/events.js';
 import { groupPerigonLeads, perigonTitle, createPerigonDiscards, createPerigonCalendar } from './js/perigon.js';
+import { extractPdfText } from './js/career.js';
 
 const themeKey = 'daybook-theme';
 const themeQuery = window.matchMedia('(prefers-color-scheme: dark)');
@@ -61,6 +62,7 @@ let eventsData = null;
 let eventSourceResults = new Map();
 let eventsLoading = false;
 let instagramResult = null;
+let instagramLoading = false;
 let instagramContextLoading = false;
 let eventsMonth = jordanToday().slice(0, 7);
 let selectedEventDay = '';
@@ -316,6 +318,8 @@ async function loadEvents(force = false) {
 }
 
 async function loadInstagramEvents() {
+  if (instagramLoading) return;
+  instagramLoading = true;
   const container = document.getElementById('perigon-events');
   const isCurrent = startRequest(container);
   setLoading(container, 'Checking Instagram event leads…');
@@ -334,6 +338,8 @@ async function loadInstagramEvents() {
     renderInstagramEvents(container, result);
   } catch (error) {
     if (isCurrent()) setError(container, 'Perigon Instagram events', error, () => loadInstagramEvents());
+  } finally {
+    instagramLoading = false;
   }
 }
 
@@ -1193,13 +1199,15 @@ function updateProgress() {
 }
 
 function showPage(name) {
+  if (name !== 'role' && location.hash.startsWith('#role/')) history.replaceState(null, '', location.pathname + location.search);
+  const navName = name === 'role' ? 'career' : name;
   document.querySelectorAll('.page').forEach(page => page.classList.toggle('active', page.id === `page-${name}`));
   document.querySelectorAll('.nav-item[data-page]').forEach(item => {
-    const active = item.dataset.page === name;
+    const active = item.dataset.page === navName;
     item.classList.toggle('active', active);
     if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current');
   });
-  const selected = document.querySelector(`.nav-item[data-page="${name}"]`);
+  const selected = document.querySelector(`.nav-item[data-page="${navName}"]`);
   document.getElementById('current-breadcrumb').textContent = selected ? selected.textContent.trim() : 'Daily brief';
   window.scrollTo({ top: 0, behavior: 'smooth' });
   if (name === 'inbox') {
@@ -1392,53 +1400,345 @@ document.getElementById('location-reset').addEventListener('click', () => {
   loadWeather();
 });
 
-function renderJobs(jobs) {
-  const container = document.getElementById('job-results');
-  container.replaceChildren();
-  if (!jobs.length) {
-    container.append(makeElement('p', 'empty-note', 'No remote roles matched those keywords. Try broader terms.'));
+let jobResults = [];
+let jobFailures = [];
+let jobHasExperience = false;
+let jobDisplayLimit = 30;
+let careerScanId = '';
+let careerScanStatus = 'idle';
+let careerScanMessage = '';
+let careerScanError = '';
+let careerPollInFlight = false;
+let careerStartQueue = Promise.resolve();
+
+const ROLE_BLOCKS = {
+  tailored: { title: 'Tailored CV', button: 'Rewrite my CV for this role', rows: 18 },
+  cover: { title: 'Cover note', button: 'Draft a cover note', rows: 10 },
+  answers: { title: 'Application answers', button: 'Draft answers to common questions', rows: 12 },
+  interview: { title: 'Interview preparation', button: 'Prepare likely questions and talking points', rows: 14 },
+  custom: { title: 'Answer a specific question', button: 'Draft an answer', rows: 7 }
+};
+let roleState = null;
+const roleDraftKey = id => `daybook.careerRole.${id}`;
+
+function saveRoleDrafts() {
+  if (!roleState) return;
+  const s = roleState;
+  try {
+    localStorage.setItem(roleDraftKey(s.job.id), JSON.stringify({
+      tailored: s.tailored, cover: s.cover, answers: s.answers, interview: s.interview, custom: s.custom,
+      customQuestion: s.customQuestion, model: s.model, confirmed: [...s.confirmed]
+    }));
+  } catch { /* storage full or unavailable: drafts stay in memory */ }
+}
+
+function appendHighlighted(parent, text, present, missing) {
+  const terms = [...present, ...missing].sort((a, b) => b.length - a.length);
+  if (!terms.length) { parent.textContent = text; return; }
+  const escaped = terms.map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const pattern = new RegExp(`(?<![a-z0-9])(${escaped.join('|')})(?![a-z0-9])`, 'gi');
+  let last = 0;
+  for (const match of text.matchAll(pattern)) {
+    if (match.index > last) parent.append(text.slice(last, match.index));
+    parent.append(makeElement('mark', present.includes(match[0].toLowerCase()) ? 'kw-present' : 'kw-missing', match[0]));
+    last = match.index + match[0].length;
+  }
+  parent.append(text.slice(last));
+}
+
+function renderRoleBlock(kind) {
+  const s = roleState;
+  const config = ROLE_BLOCKS[kind];
+  const box = s.blocks[kind];
+  box.replaceChildren();
+  box.append(makeElement('h3', '', config.title));
+  if (kind === 'custom') {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.maxLength = 600;
+    input.placeholder = 'Paste the application question here';
+    input.value = s.customQuestion;
+    input.setAttribute('aria-label', 'Application question');
+    input.addEventListener('input', () => { s.customQuestion = input.value; saveRoleDrafts(); });
+    box.append(input);
+  }
+  const run = makeElement('button', 'text-button', s[kind] ? 'Generate again' : config.button);
+  run.type = 'button';
+  run.disabled = s.busy.has(kind) || !s.data?.models?.length;
+  run.addEventListener('click', () => generateRole(kind));
+  box.append(run);
+  if (s.busy.has(kind)) box.append(makeElement('p', 'news-meta', 'Working… a local model can take a few minutes.'));
+  if (s.errors[kind]) box.append(makeElement('p', 'inline-error-text', s.errors[kind]));
+  (s.warnings[kind] || []).forEach(text => box.append(makeElement('p', 'inline-error-text', text)));
+  if (s[kind]) {
+    if (kind === 'tailored') {
+      const original = new Set(document.getElementById('experience').value.split(/\r?\n/).map(line => line.trim()).filter(Boolean));
+      const changed = s.tailored.split(/\r?\n/).filter(line => line.trim() && !original.has(line.trim())).length;
+      box.append(makeElement('p', 'news-meta', `${changed} line(s) differ from your saved CV.`));
+    }
+    const area = document.createElement('textarea');
+    area.rows = config.rows;
+    area.value = s[kind];
+    area.setAttribute('aria-label', config.title);
+    area.addEventListener('input', () => { s[kind] = area.value; saveRoleDrafts(); });
+    box.append(area);
+    const copy = makeElement('button', 'text-button', 'Copy');
+    copy.type = 'button';
+    copy.addEventListener('click', () => navigator.clipboard?.writeText(s[kind]));
+    box.append(copy);
+    if (kind === 'tailored') {
+      const save = makeElement('button', 'text-button', 'Download .txt');
+      save.type = 'button';
+      save.addEventListener('click', () => {
+        const url = URL.createObjectURL(new Blob([s.tailored], { type: 'text/plain;charset=utf-8' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `CV - ${(s.job.company || 'role').replace(/[^\w ]+/g, '')}.txt`;
+        link.click();
+        URL.revokeObjectURL(url);
+      });
+      box.append(save);
+    }
+  }
+}
+
+async function generateRole(kind) {
+  const s = roleState;
+  if (!s || s.busy.has(kind)) return;
+  s.busy.add(kind);
+  s.errors[kind] = '';
+  renderRoleBlock(kind);
+  try {
+    const body = { url: s.job.url, mode: kind === 'tailored' ? 'rewrite' : 'draft', kind, confirmed: [...s.confirmed], model: s.model || undefined };
+    if (kind === 'custom') body.question = s.customQuestion;
+    const result = await requestJson('/api/career-tailor', { method: 'POST', body });
+    s[kind] = result.text ?? result.tailored ?? '';
+    s.warnings[kind] = result.warnings || [];
+    saveRoleDrafts();
+  } catch (error) {
+    s.errors[kind] = error.message;
+  } finally {
+    s.busy.delete(kind);
+    if (roleState === s) renderRoleBlock(kind);
+  }
+}
+
+function renderRolePage() {
+  const s = roleState;
+  const root = document.getElementById('role-detail');
+  root.replaceChildren();
+  const job = s.job;
+  root.append(makeElement('h1', '', job.title || 'Untitled role'));
+  const meta = [job.company, job.location || (job.regions.includes('worldwide') ? 'Remote worldwide' : ''), job.source, formatDate(job.published), `Match ${Math.round(job.aiScore * 100)}%`].filter(Boolean).join(' · ');
+  root.append(makeElement('p', 'news-meta', meta));
+  const href = safeUrl(job.url);
+  if (href) {
+    const original = makeElement('a', '', 'Open the original posting ↗');
+    original.href = href;
+    original.target = '_blank';
+    original.rel = 'noopener noreferrer';
+    root.append(original);
+  }
+  if (!job.hasDescription) {
+    root.append(makeElement('p', 'empty-note', 'No posting description was found for this role, so the CV and answers cannot be tailored to it. Open the original posting to read it.'));
     return;
   }
-  jobs.forEach(job => {
+  if (s.loading) { root.append(makeElement('p', 'news-meta', 'Retrieving the job description…')); return; }
+  if (s.loadError) { root.append(makeElement('p', 'inline-error-text', s.loadError)); return; }
+  const data = s.data;
+  root.append(makeElement('p', 'source-note', 'Everything below runs on this computer. Drafts reuse only what your CV already says; confirm any missing skill you genuinely have, and review everything before sending it.'));
+  root.append(makeElement('h2', '', 'Job description'));
+  root.append(makeElement('p', 'news-meta', `Highlighted: green = already in your CV, orange = missing from your CV. Posting text from ${job.descriptionFrom || job.source}.`));
+  const description = makeElement('div', 'role-description');
+  appendHighlighted(description, data.description || '', data.present, data.missing);
+  root.append(description);
+  if (data.missing.length) {
+    root.append(makeElement('h2', '', 'Skills missing from your CV'));
+    root.append(makeElement('p', 'news-meta', 'Tick the ones you genuinely have experience with. Only ticked skills may be added to your CV and answers.'));
+    data.missing.forEach(term => {
+      const label = makeElement('label', 'tailor-option');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.checked = s.confirmed.has(term);
+      box.addEventListener('change', () => { if (box.checked) s.confirmed.add(term); else s.confirmed.delete(term); saveRoleDrafts(); });
+      label.append(box, document.createTextNode(` ${term}`));
+      root.append(label);
+    });
+  }
+  if (data.models.length) {
+    const row = makeElement('div', 'tailor-controls');
+    row.append(makeElement('span', 'news-meta', 'Local model:'));
+    const select = document.createElement('select');
+    data.models.forEach(name => select.append(new Option(name, name)));
+    select.value = data.models.includes(s.model) ? s.model : data.models[0];
+    s.model = select.value;
+    select.addEventListener('change', () => { s.model = select.value; saveRoleDrafts(); });
+    row.append(select);
+    root.append(row);
+  } else {
+    root.append(makeElement('p', 'inline-error-text', 'No local chat model is installed, so nothing can be drafted yet. Run: ollama pull qwen2.5:7b-instruct'));
+  }
+  s.blocks = {};
+  Object.keys(ROLE_BLOCKS).forEach(kind => {
+    s.blocks[kind] = makeElement('section', 'role-block');
+    root.append(s.blocks[kind]);
+    renderRoleBlock(kind);
+  });
+}
+
+async function showRole(id) {
+  const job = jobResults.find(item => item.id === id);
+  if (!job) { showPage('career'); return; }
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(roleDraftKey(id)) || '{}'); } catch { saved = {}; }
+  const s = roleState = {
+    job, data: null, loading: job.hasDescription, loadError: '', blocks: {}, busy: new Set(), errors: {}, warnings: {},
+    confirmed: new Set(Array.isArray(saved.confirmed) ? saved.confirmed : []), model: saved.model || '',
+    tailored: saved.tailored || '', cover: saved.cover || '', answers: saved.answers || '', interview: saved.interview || '',
+    custom: saved.custom || '', customQuestion: saved.customQuestion || ''
+  };
+  showPage('role');
+  renderRolePage();
+  if (!job.hasDescription) return;
+  try {
+    s.data = await requestJson('/api/career-tailor', { method: 'POST', body: { url: job.url, mode: 'gaps' } });
+  } catch (error) {
+    s.loadError = `Could not retrieve this role: ${error.message}`;
+  } finally {
+    s.loading = false;
+    if (roleState === s) renderRolePage();
+  }
+}
+
+function routeFromHash() {
+  const match = /^#role\/([a-f0-9]{12})$/.exec(location.hash);
+  if (match) { showRole(match[1]); return; }
+  if (document.getElementById('page-role').classList.contains('active')) {
+    roleState = null;
+    showPage('career');
+  }
+}
+window.addEventListener('hashchange', routeFromHash);
+document.getElementById('role-back').addEventListener('click', () => { location.hash = ''; });
+
+function renderJobs() {
+  const container = document.getElementById('job-results');
+  container.replaceChildren();
+  const region = document.getElementById('job-region').value || 'all';
+  const eligible = jobResults.filter(job => (!job.expiry || job.expiry * 1000 > Date.now()) &&
+    Array.isArray(job.regions) && (region === 'all' ? job.regions.length : job.regions.includes(region)));
+  const matched = eligible.filter(job => !job.nearMiss);
+  const nearMisses = eligible.filter(job => job.nearMiss);
+  const jobs = matched.slice(0, jobDisplayLimit);
+  if (careerScanMessage) container.append(makeElement('p', 'source-note', careerScanMessage));
+  if (careerScanError) container.append(makeElement('p', 'inline-error-text', careerScanError));
+  if (jobFailures.length) container.append(makeElement('p', 'inline-error-text', `Some sources failed (${jobFailures.join(', ')}), so results may be incomplete. Try again.`));
+  if (!jobHasExperience) {
+    container.append(makeElement('p', 'empty-note', 'Add and save your CV to start finding roles.'));
+  } else if (!jobs.length) {
+    container.append(makeElement('p', 'empty-note', careerScanStatus === 'scanning'
+      ? 'Screened roles will appear here as they are found.'
+      : 'No screened roles found in this location. Try again later.'));
+  } else {
+    container.append(makeElement('p', 'source-note', 'Screened and ordered by local AI similarity. Check the role and requirements; suitability is not guaranteed.'));
+  }
+  const appendJob = (job, nearMiss) => {
     const item = makeElement('article', 'news-item');
     const heading = makeElement('h3');
     const href = safeUrl(job.url);
-    if (href) {
-      const link = makeElement('a', '', job.title || 'Untitled role');
-      link.href = href;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      heading.append(link);
-    } else {
-      heading.textContent = job.title || 'Untitled role';
-    }
+    const link = makeElement('a', '', job.title || 'Untitled role');
+    link.href = `#role/${job.id}`;
+    heading.append(link);
     item.append(heading);
-    const meta = [job.company, job.location, formatDate(job.published)].filter(Boolean).join(' · ');
+    const meta = [job.company, job.location || (job.regions.includes('worldwide') ? 'Remote worldwide' : ''), job.source, formatDate(job.published)].filter(Boolean).join(' · ');
     if (meta) item.append(makeElement('p', 'news-meta', meta));
+    if (href) {
+      const original = makeElement('a', 'news-meta', 'Original posting ↗');
+      original.href = href;
+      original.target = '_blank';
+      original.rel = 'noopener noreferrer';
+      item.append(original);
+    }
+    if (!job.hasDescription) item.append(makeElement('p', 'news-meta', (job.source === 'LinkedIn alert' ? 'Could not find this posting on the company site; screened on title, company and location only.' : 'Posting description was not provided by the source; screening used the title only.')));
+    else if (job.descriptionTruncated) item.append(makeElement('p', 'news-meta', 'This posting is very long; matching used its first 100,000 characters.'));
+    if (nearMiss) item.append(makeElement('p', 'news-meta', `Match score ${Math.round(job.aiScore * 100)}% (below the screening cut-off)`));
     container.append(item);
-  });
-  container.append(makeElement('p', 'tiny-note', 'Remote roles from Remotive. Only your keywords are sent, via this local app.'));
+  };
+  jobs.forEach(job => appendJob(job, false));
+  if (matched.length > jobs.length) {
+    const more = makeElement('button', 'text-button', `Show more roles (${matched.length - jobs.length} remaining)`);
+    more.type = 'button';
+    more.addEventListener('click', () => { jobDisplayLimit += 30; renderJobs(); });
+    container.append(more);
+  }
+  if (jobHasExperience && nearMisses.length) {
+    container.append(makeElement('h3', '', 'Closest near-misses'));
+    container.append(makeElement('p', 'source-note', 'These did not pass screening. They are the closest roles found, shown so you can judge how far off they are.'));
+    nearMisses.forEach(job => appendJob(job, true));
+  }
+  const notice = makeElement('p', 'tiny-note', 'Local AI screening is approximate and can miss relevant jobs or include unsuitable ones. Verify qualifications, location and work authorization. Sources and coverage are limited. ');
+  const himalayas = makeElement('a', '', 'Himalayas');
+  himalayas.href = 'https://himalayas.app/';
+  himalayas.target = '_blank';
+  himalayas.rel = 'noopener noreferrer';
+  notice.append(himalayas);
+  container.append(notice);
 }
 
-async function searchJobs() {
+async function refreshCareerStatus() {
+  const scanId = careerScanId;
+  if (!scanId || careerPollInFlight || careerScanStatus === 'failed') return;
+  careerPollInFlight = true;
+  try {
+    const result = await requestJson('/api/career-scan/status', { method: 'POST', body: { scanId } });
+    if (scanId !== careerScanId) return;
+    if (!Array.isArray(result.jobs) || !Array.isArray(result.warnings)) throw new Error('The career scan returned an invalid response.');
+    jobResults = result.jobs;
+    jobFailures = result.warnings;
+    careerScanStatus = result.status;
+    careerScanMessage = result.message || '';
+    careerScanError = result.error ? `Background search stopped: ${result.error} Select Find roles to retry.` : '';
+    renderJobs();
+  } catch (error) {
+    if (scanId !== careerScanId) return;
+    careerScanError = `Could not check the background search: ${error.message}`;
+    if (error.status === 400) careerScanStatus = 'failed';
+    renderJobs();
+  } finally { careerPollInFlight = false; }
+}
+
+async function searchJobs(saveKeywords = true) {
   const input = document.getElementById('job-keywords');
   const keywords = input.value.trim();
+  const experience = document.getElementById('experience').value.trim();
   const container = document.getElementById('job-results');
-  if (keywords.length < 2) {
-    setStatus('job-status', 'Enter at least two characters of keywords.', true);
-    return;
-  }
-  localStorage.setItem(storageKeys.jobKeywords, keywords);
   const isCurrent = startRequest(container);
+  careerScanId = '';
   setStatus('job-status', '');
-  setLoading(container, 'Searching remote roles…');
+  setLoading(container, 'Starting background search…');
   try {
-    const result = await requestJson(`/api/jobs?q=${encodeURIComponent(keywords)}`);
+    if (saveKeywords) localStorage.setItem(storageKeys.jobKeywords, keywords);
+    const region = document.getElementById('job-region').value || 'all';
+    const request = careerStartQueue.then(() => requestJson('/api/career-scan', { method: 'POST', body: { cv: experience, preferences: keywords, region } }));
+    careerStartQueue = request.catch(() => {});
+    const result = await request;
     if (!isCurrent()) return;
-    renderJobs(result.jobs || []);
+    if (typeof result.scanId !== 'string' || (experience && !result.scanId)) throw new Error('The background search returned an invalid response.');
+    careerScanId = result.scanId;
+    jobHasExperience = Boolean(experience);
+    jobResults = [];
+    jobFailures = [];
+    jobDisplayLimit = 30;
+    careerScanStatus = experience ? 'scanning' : 'idle';
+    careerScanMessage = experience ? 'Searching in the background.' : '';
+    careerScanError = '';
+    renderJobs();
+    if (careerScanId) await refreshCareerStatus();
+    return true;
   } catch (error) {
     if (!isCurrent()) return;
-    setError(container, 'Role search', error, searchJobs);
+    setError(container, 'Role search', error, () => searchJobs());
+    return false;
   }
 }
 
@@ -1447,12 +1747,46 @@ document.getElementById('job-form').addEventListener('submit', event => {
   searchJobs();
 });
 
+document.getElementById('job-region').addEventListener('change', () => { jobDisplayLimit = 30; searchJobs(false); });
+window.setInterval(refreshCareerStatus, 10000);
+
+document.getElementById('cv-pdf').addEventListener('change', async event => {
+  const input = event.currentTarget;
+  const [file] = input.files;
+  input.value = '';
+  if (!file) return;
+  const isCurrent = startRequest(input);
+  const status = document.getElementById('cv-pdf-status');
+  status.classList.remove('save-error');
+  status.textContent = 'Reading PDF on this device…';
+  try {
+    const pdfjs = await import('/pdfjs/pdf.mjs');
+    pdfjs.GlobalWorkerOptions.workerSrc = '/pdfjs/pdf.worker.mjs';
+    const text = await extractPdfText(file, pdfjs);
+    if (!isCurrent()) return;
+    const experience = document.getElementById('experience');
+    if (experience.value.trim() && !window.confirm('Replace your current CV notes with the extracted PDF text?')) {
+      status.textContent = 'Existing CV notes were kept.';
+      return;
+    }
+    experience.value = text;
+    status.textContent = 'Text imported. Review it and select Save on this device.';
+    searchJobs(false);
+  } catch (error) {
+    if (!isCurrent()) return;
+    status.classList.add('save-error');
+    status.textContent = `Could not import PDF: ${error.message}. Make sure dependencies are installed and the PDF is not password-protected.`;
+  }
+});
+
 document.getElementById('career-form').addEventListener('submit', event => {
   event.preventDefault();
   try {
     localStorage.setItem(storageKeys.experience, document.getElementById('experience').value);
     localStorage.setItem(storageKeys.goals, document.getElementById('career-goals').value);
     document.getElementById('profile-save-status').textContent = 'Saved on this device';
+    document.getElementById('profile-save-status').classList.remove('save-error');
+    searchJobs(false);
   } catch (error) {
     document.getElementById('profile-save-status').textContent = `Could not save on this device: ${error.message}`;
     document.getElementById('profile-save-status').classList.add('save-error');
@@ -1461,6 +1795,11 @@ document.getElementById('career-form').addEventListener('submit', event => {
 document.getElementById('save-study-notes').addEventListener('click', () => saveText(storageKeys.notes, document.getElementById('study-notes').value, 'notes-save-status', 'Notes saved on this device'));
 
 function loadStoredFields() {
+  careerScanId = '';
+  startRequest(document.getElementById('cv-pdf'));
+  startRequest(document.getElementById('job-results'));
+  document.getElementById('cv-pdf-status').textContent = '';
+  document.getElementById('job-results').replaceChildren();
   document.getElementById('experience').value = store.getText(storageKeys.experience);
   document.getElementById('career-goals').value = store.getText(storageKeys.goals);
   document.getElementById('study-notes').value = store.getText(storageKeys.notes);
@@ -1487,20 +1826,23 @@ document.getElementById('import-data').addEventListener('change', async event =>
     if (file.size > 1_000_000) throw new Error('This file is too large to be a Daybook backup.');
     store.importData(JSON.parse(await file.text()));
     loadStoredFields();
+    const careerUpdated = await searchJobs(false);
     refreshTasks();
     updateLocationLabels();
     loadWeather();
-    setStatus('data-status', 'Backup imported. Notes, tasks, weather location and job keywords were replaced.');
+    setStatus('data-status', careerUpdated
+      ? 'Backup imported. Notes, tasks, weather location and job keywords were replaced.'
+      : 'Backup imported, but the background career search could not be updated. Close the local app.', !careerUpdated);
   } catch (error) {
     setStatus('data-status', `Could not import: ${error instanceof SyntaxError ? 'the file is not valid JSON.' : error.message}`, true);
   }
 });
 
-document.getElementById('clear-local-data').addEventListener('click', () => {
+document.getElementById('clear-local-data').addEventListener('click', async () => {
   if (!window.confirm('Clear saved career notes, study notes, study tasks, weather location and job keywords from this browser? Mailbox tokens are kept.')) return;
   store.clearAll();
   loadStoredFields();
-  document.getElementById('job-results').replaceChildren();
+  if (!await searchJobs(false)) setStatus('data-status', 'Browser data was cleared, but the background career search could not be stopped. Close the local app.', true);
   refreshTasks();
   updateLocationLabels();
   loadWeather();
@@ -1528,6 +1870,7 @@ document.querySelectorAll('[data-provider-select]').forEach(tab => {
   tab.setAttribute('aria-pressed', String(selected));
 });
 document.querySelector('.nav-item[data-page="overview"]').setAttribute('aria-current', 'page');
+if (location.hash.startsWith('#role/')) history.replaceState(null, '', location.pathname + location.search);
 updateLocationLabels();
 refreshTasks();
 if (new URLSearchParams(window.location.search).get('connected') === '1') {
@@ -1536,17 +1879,19 @@ if (new URLSearchParams(window.location.search).get('connected') === '1') {
 }
 
 async function initialize() {
+  const status = loadStatus();
+  loadInstagramEvents();
+  searchJobs(false);
+  const weather = loadWeather();
+  const briefing = loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector('[data-overview-topic="for-you"]'));
+  loadEvents();
   loadPerigonSettings().catch(error => {
     const status = document.getElementById('perigon-status');
     status.textContent = `Could not load Perigon settings: ${error.message}`;
     status.classList.add('save-error');
   });
-  await loadStatus();
-  await Promise.all([
-    loadWeather(),
-    loadBriefing(selectedOverviewTopic, document.getElementById('overview-news'), '[data-overview-topic]', document.querySelector('[data-overview-topic="for-you"]')),
-    loadOverviewMail()
-  ]);
+  await status;
+  await Promise.all([weather, briefing, loadOverviewMail()]);
 }
 
 initialize();

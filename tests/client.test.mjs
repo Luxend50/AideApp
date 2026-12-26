@@ -602,11 +602,13 @@ test('export then import round-trips, and bad files are rejected without writing
   const a = createStore(source, () => 'x1');
   a.addTask('Plan week');
   source.setItem(STORAGE_KEYS.notes, 'my notes');
+  source.setItem(STORAGE_KEYS.jobKeywords, 'product '.repeat(60));
   const exported = JSON.parse(JSON.stringify(a.exportData(new Date('2024-01-01T00:00:00Z'))));
   const target = memoryStorage();
   const b = createStore(target);
   b.importData(exported);
   assert.equal(b.getText(STORAGE_KEYS.notes), 'my notes');
+  assert.equal(b.getText(STORAGE_KEYS.jobKeywords), 'product '.repeat(60));
   assert.equal(b.getTasks().some(t => t.label === 'Plan week'), true);
   const untouched = memoryStorage();
   assert.throws(() => createStore(untouched).importData({ app: 'other' }), /not a Daybook export/);

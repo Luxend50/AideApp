@@ -9,6 +9,9 @@ $wanted += 'ConvertFrom-TzkrtiEvents', 'ConvertFrom-EventbriteEvents', 'Get-Book
 $wanted += 'Repair-PerigonCaptionEncoding', 'Get-PerigonResponse'
 $wanted += 'ConvertFrom-GoogleNewsFeed'
 $wanted += 'Get-EventDetails'
+$wanted += 'Search-Jobs'
+$wanted += 'Get-CareerTextChunks', 'Get-CareerVectors', 'Get-CareerSimilarity', 'Get-CareerJobRegions', 'Test-CareerGeneration', 'Set-CareerScanState', 'Invoke-CareerScan', 'Get-CareerSourceResults', 'Get-CareerPriorityTerms', 'Get-CareerJobPriority', 'Get-CareerJobFingerprint'
+$wanted += 'Get-CareerJobSegments', 'Test-CareerJobFresh', 'Get-CareerEmbeddingCache', 'Save-CareerEmbeddingCache', 'Get-CareerSegmentKeys', 'Get-CareerDocumentVectors', 'Get-CareerPreferencePhrases', 'Test-CareerPreferenceInTitle', 'Test-CareerPreferenceInBody', 'Get-WorkdayPostedAge', 'Get-WorkdaySites', 'Get-CareerPostingKeywords', 'Test-CareerTermInText', 'New-CareerResult', 'Get-CareerResultList'
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $true)) {
   . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -28,6 +31,207 @@ Assert-Equal 'status not_connected' 401 (Get-HttpStatusForError 'not_connected')
 Assert-Equal 'status not configured' 503 (Get-HttpStatusForError 'Google is not configured')
 Assert-Equal 'status 429' 429 (Get-HttpStatusForError 'The remote server returned an error: (429) Too Many')
 Assert-Equal 'status default' 502 (Get-HttpStatusForError 'boom')
+
+& {
+  function Get-CachedValue($Key, $Minutes, $Fetch) { & $Fetch }
+  $script:Locks = @{ Jobs = New-Object object }
+  function Invoke-RestMethod {
+    param($Method, $Uri, $TimeoutSec, $Headers)
+    $script:lastJobUri = $Uri
+    if ($Uri -like '*remotive*') { return @{ jobs = @(@{ title = 'Analyst'; url = 'https://example.test/role'; company_name = 'Example'; tags = @('SQL'); description = '<p>Data &amp; analytics</p>' }) } }
+    if ($Uri -like '*greenhouse*') { return @{ jobs = @(@{ title = 'Analyst'; absolute_url = 'https://example.test/role'; location = @{name='Amman, Jordan'}; content = ('&lt;p&gt;Data &amp;amp; analytics&lt;/p&gt;' + ('x' * 12001) + '&lt;p&gt;Tail&lt;/p&gt;') }, @{ title='Long'; absolute_url='https://example.test/long'; content=('x' * 100001) }) } }
+    if ($Uri -like '*himalayas*') { return @{ jobs = @(@{ title='Expired'; applicationLink='https://example.test/expired'; expiryDate=1 }, @{ title='Open'; applicationLink='https://example.test/open'; expiryDate=4102444800; locationRestrictions=@(); timezoneRestrictions=@() }) } }
+    return @(@{legal='terms'}, @{position='Developer'; url='https://remoteok.com/remote-jobs/123'; location='Worldwide'; tags=@('code')})
+  }
+  $job = @(Search-Jobs 'remotive')[0]
+  Assert-Equal 'job descriptions are decoded as text' 'Data & analytics' $job.description
+  Assert-Equal 'job tags are available for matching' 'SQL' $job.tags[0]
+  Assert-Equal 'Remotive fetch is fixed and contains no search terms' 'https://remotive.com/api/remote-jobs?limit=100' $script:lastJobUri
+  $employerJobs = @(Search-Jobs 'careem')
+  $job = $employerJobs[0]
+  Assert-Equal 'employer location normalized' 'Amman, Jordan' $job.location
+  Assert-Equal 'employer HTML decoded' $true ($job.description.StartsWith('Data & analytics'))
+  Assert-Equal 'long employer descriptions are not cut at 12000' $true ($job.description.EndsWith('Tail'))
+  Assert-Equal 'paragraph breaks retained' $true ($job.description -match "analytics\s*\nx")
+  Assert-Equal 'complete description not marked truncated' $false $job.descriptionTruncated
+  Assert-Equal 'oversized description marked truncated' $true $employerJobs[1].descriptionTruncated
+  Assert-Equal 'oversized description bounded' 100000 $employerJobs[1].description.Length
+  $jobs = @(Search-Jobs 'himalayas')
+  Assert-Equal 'expired Himalayas jobs removed' 1 $jobs.Count
+  Assert-Equal 'Himalayas application URL preserved' 'https://example.test/open' $jobs[0].url
+  Assert-Equal 'Himalayas eligibility fields retained' $true $jobs[0].eligibilityKnown
+  Assert-Equal 'Remote OK legal notice skipped' 1 @(Search-Jobs 'remoteok').Count
+  $rejected = $false
+  try { Search-Jobs 'https://example.test/' } catch { $rejected = $true }
+  Assert-Equal 'job sources are allowlisted' $true $rejected
+}
+
+& {
+  $script:CareerState = [hashtable]::Synchronized(@{
+    Lock = New-Object object; Generation = 'test'; Results = @(); Status = 'scanning'; Message = ''; Error = ''; Warnings = @()
+  })
+  function Get-CareerEmbeddings($Texts) {
+    $vectors = New-Object System.Collections.ArrayList
+    foreach ($text in $Texts) { [void]$vectors.Add([double[]]@($text.Length, 1)) }
+    return ,$vectors.ToArray()
+  }
+  $chunks = Get-CareerTextChunks ('word ' * 500)
+  Assert-Equal 'long CV split into multiple segments' $true ($chunks.Count -gt 1)
+  $vectors = Get-CareerVectors @('first', 'second', 'third') 'test'
+  Assert-Equal 'embedding batches preserve vector count' 3 $vectors.Count
+  Assert-Equal 'embedding batches preserve order' 6 $vectors[1][0]
+  $queryVector = ,([double[]]@(1, 0))
+  Assert-Equal 'cosine similarity compares vectors' 1 ([Math]::Round((Get-CareerSimilarity $queryVector $queryVector), 5))
+  Assert-Equal 'worldwide remote source accepted' 'worldwide' ((Get-CareerJobRegions @{ source='Remote OK'; location='Worldwide'; description='' }) -join ',')
+  Assert-Equal 'worldwide with timezone restriction rejected' 0 (Get-CareerJobRegions @{ source='Remote OK'; location='Worldwide'; description='Must be located in the US' }).Count
+  Assert-Equal 'Jordan region recognized' 'jordan' ((Get-CareerJobRegions @{ location='Amman, Jordan'; description='' }) -join ',')
+  Assert-Equal 'Southeast Asia region recognized' 'sea' ((Get-CareerJobRegions @{ location='Singapore'; description='' }) -join ',')
+  Assert-Equal 'limited Himalayas timezone rejected' 0 (Get-CareerJobRegions @{ source='Himalayas'; eligibilityKnown=$true; restrictions=@(); timezones=@(8); description='' }).Count
+  Assert-Equal 'unrestricted Himalayas accepted' 'worldwide' ((Get-CareerJobRegions @{ source='Himalayas'; eligibilityKnown=$true; restrictions=@(); timezones=@(); description='' }) -join ',')
+}
+
+& {
+  $script:CareerState = [hashtable]::Synchronized(@{
+    Lock = New-Object object; Generation = 'test'; Results = @(); Status = 'scanning'; Message = ''; Error = ''; Warnings = @()
+  })
+  function Get-CareerSourceResults($Sources) {
+    foreach ($source in $Sources) {
+      $jobs = @()
+      if ($source -eq 'careem') {
+        $jobs = @(
+          @{ title='Product manager'; description='product analytics'; location='Amman, Jordan'; url='https://example.test/match'; source='Careem' },
+          @{ title='Nurse'; description='medical nursing'; location='Amman, Jordan'; url='https://example.test/unrelated'; source='Careem' }
+        )
+      }
+      [pscustomobject]@{ Source=$source; Jobs=$jobs; Failed=($source -eq 'agoda') }
+    }
+  }
+  function Get-CareerVectors($Texts, $Generation) {
+    $vectors = New-Object System.Collections.ArrayList
+    foreach ($text in $Texts) {
+      if ($text -match 'nurs') { [void]$vectors.Add([double[]]@(0, 1)) }
+      else { [void]$vectors.Add([double[]]@(1, 0)) }
+    }
+    return ,$vectors.ToArray()
+  }
+  function Start-Sleep($Seconds) { $script:CareerState.Generation = '' }
+  Invoke-CareerScan 'test' 'Synthetic product management CV' ''
+  Assert-Equal 'background scan finishes after mocked pass' 'waiting' $script:CareerState.Status
+  Assert-Equal 'only passing role is published' 1 $script:CareerState.Results.Count
+  Assert-Equal 'matching role is published' 'Product manager' $script:CareerState.Results[0].title
+  Assert-Equal 'source failures stay visible' 'agoda' ($script:CareerState.Warnings -join ',')
+  Assert-Equal 'response does not expose CV' $false (($script:CareerState.Results | ConvertTo-Json -Depth 10) -match 'Synthetic product management CV')
+  Set-CareerScanState 'test' @{ Results = @() }
+  Assert-Equal 'superseded scan cannot overwrite results' 1 $script:CareerState.Results.Count
+}
+
+& {
+  $shared = [hashtable]::Synchronized(@{ Lock=New-Object object; Started=0 })
+  $state = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+  $state.Variables.Add((New-Object Management.Automation.Runspaces.SessionStateVariableEntry('Shared', $shared, '')))
+  $mock = @'
+param($Source)
+if ($Source -eq 'bad') { throw 'source offline' }
+[Threading.Monitor]::Enter($script:Shared.Lock)
+try { $script:Shared.Started++ } finally { [Threading.Monitor]::Exit($script:Shared.Lock) }
+$limit = [DateTime]::UtcNow.AddSeconds(5)
+while ($script:Shared.Started -lt 2 -and [DateTime]::UtcNow -lt $limit) { [Threading.Thread]::Sleep(10) }
+if ($script:Shared.Started -lt 2) { throw 'sources did not overlap' }
+return @{ title="Product $Source"; description='product analytics'; location='Amman, Jordan'; url="https://example.test/$Source"; source='Careem' }
+'@
+  $state.Commands.Add((New-Object Management.Automation.Runspaces.SessionStateFunctionEntry('Search-Jobs', $mock)))
+  $pool = [runspacefactory]::CreateRunspacePool(1, 3, $state, $Host)
+  try {
+    $pool.Open()
+    $script:CareerState = @{ SourcePool=$pool }
+    $results = @(Get-CareerSourceResults @('first', 'second', 'bad'))
+    Assert-Equal 'job sources overlap rather than run serially' 2 @($results | Where-Object { -not $_.Failed }).Count
+    Assert-Equal 'source failure does not hide successful sources' 'bad' @($results | Where-Object { $_.Failed })[0].Source
+    $script:CareerState = [hashtable]::Synchronized(@{
+      SourcePool=$pool; Lock=New-Object object; Generation='test'; Results=@(); Status='scanning'; Message=''; Error=''; Warnings=@()
+    })
+    function Get-CareerVectors($Texts, $Generation) {
+      $vectors = New-Object System.Collections.ArrayList
+      foreach ($text in $Texts) { [void]$vectors.Add([double[]]@(1, 0)) }
+      return ,$vectors.ToArray()
+    }
+    function Start-Sleep($Seconds) { $script:CareerState.Generation = '' }
+    Invoke-CareerScan 'test' 'Synthetic product analytics CV' ''
+    Assert-Equal 'concurrent source results reach the screening pipeline' 62 $script:CareerState.Results.Count
+  } finally { $pool.Close(); $pool.Dispose() }
+}
+
+& {
+  $script:CareerState = [hashtable]::Synchronized(@{
+    Lock = New-Object object; Generation = 'test'; Results = @(); Status = 'scanning'; Message = ''; Error = ''; Warnings = @()
+  })
+  $script:careerPass = 0
+  $script:screenedTexts = New-Object System.Collections.ArrayList
+  function Get-CareerSourceResults($Sources) {
+    $script:careerPass++
+    $nurseDescription = if ($script:careerPass -ge 3) { 'product analytics' } else { 'medical nursing' }
+    [pscustomobject]@{ Source='careem'; Failed=$false; Jobs=@(
+      @{ title='Nurse'; description=$nurseDescription; location='Amman, Jordan'; url='https://example.test/other'; source='Careem' },
+      @{ title='Product manager'; description='product analytics'; location='Amman, Jordan'; url='https://example.test/match'; source='Careem' }
+    ) }
+  }
+  function Get-CareerVectors($Texts, $Generation) {
+    $vectors = New-Object System.Collections.ArrayList
+    foreach ($text in $Texts) {
+      if ($text -like 'title:*') { [void]$script:screenedTexts.Add($text) }
+      if ($text -match 'medical nursing') { [void]$vectors.Add([double[]]@(0, 1)) }
+      else { [void]$vectors.Add([double[]]@(1, 0)) }
+    }
+    return ,$vectors.ToArray()
+  }
+  function Start-Sleep($Seconds) { if ($script:careerPass -ge 3) { $script:CareerState.Generation = '' } }
+  Invoke-CareerScan 'test' 'Synthetic product analytics experience' ''
+  Assert-Equal 'likely jobs are screened before lower-priority jobs' $true ($script:screenedTexts[0] -like 'title: Product manager*')
+  Assert-Equal 'unchanged passing and failing jobs are reused' 3 $script:screenedTexts.Count
+  Assert-Equal 'changed posting is screened again' $true ($script:screenedTexts[2] -like '*product analytics*')
+  Assert-Equal 'revised posting can become a match' 2 $script:CareerState.Results.Count
+  $script:CareerState.Generation = 'new-profile'
+  Invoke-CareerScan 'new-profile' 'Another synthetic CV' ''
+  Assert-Equal 'a changed profile reuses cached posting embeddings' 3 $script:screenedTexts.Count
+}
+
+& {
+  $longText = ('Intro about the role. ' * 60) + ('Benefits and perks. ' * 200) + 'Requirements: ten years of Kubernetes operations.' + (' Legal boilerplate.' * 300)
+  $segments = Get-CareerJobSegments @{ title='Engineer'; description=$longText }
+  Assert-Equal 'posting text is capped to a few segments' $true ($segments.Count -le 4)
+  Assert-Equal 'requirements section is included' $true (($segments -join ' ') -match 'Kubernetes')
+  Assert-Equal 'recent posting is fresh' $true (Test-CareerJobFresh @{ published=[DateTimeOffset]::UtcNow.AddDays(-2).ToString('o') } 7)
+  Assert-Equal 'old posting is stale' $false (Test-CareerJobFresh @{ published=[DateTimeOffset]::UtcNow.AddDays(-20).ToString('o') } 7)
+  Assert-Equal 'undated posting is kept' $true (Test-CareerJobFresh @{ published='' } 7)
+  Assert-Equal 'unparseable date is kept' $true (Test-CareerJobFresh @{ published='sometime' } 7)
+  $phrases = Get-CareerPreferencePhrases 'Power BI roles, Microsoft Fabric'
+  Assert-Equal 'preference phrases are trimmed' 'power bi|microsoft fabric' ($phrases -join '|')
+  Assert-Equal 'title phrase is detected' $true (Test-CareerPreferenceInTitle @{ title='Senior Power BI Developer'; tags=@() } $phrases)
+  Assert-Equal 'body needs repeated mentions' $false (Test-CareerPreferenceInBody @{ description='We use power bi once.' } $phrases)
+  Assert-Equal 'workday relative dates' '0,3,99' ((@('Posted Today','Posted 3 Days Ago','Posted 30+ Days Ago') | ForEach-Object { Get-WorkdayPostedAge $_ }) -join ',')
+  $script:Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+  Assert-Equal 'workday site list parses' $true (@(Get-WorkdaySites).Count -gt 500)
+  Assert-Equal 'repeated body mentions pass' $true (Test-CareerPreferenceInBody @{ description='Power BI, power bi dashboards and POWER BI.' } $phrases)
+  Assert-Equal 'unrelated title is not boosted' $false (Test-CareerPreferenceInTitle @{ title='Account Executive'; tags=@('sales') } $phrases)
+
+  $path = Join-Path ([IO.Path]::GetTempPath()) "career-cache-$([guid]::NewGuid().ToString('N')).tsv"
+  try {
+    $script:CareerState = [hashtable]::Synchronized(@{ Lock = New-Object object; EmbedCache = $null; EmbedCachePath = $path })
+    $script:embedCalls = 0
+    function Get-CareerVectors($Texts, $Generation) {
+      $script:embedCalls += $Texts.Count
+      $vectors = New-Object System.Collections.ArrayList
+      foreach ($text in $Texts) { [void]$vectors.Add([double[]]@(0.5, 0.25)) }
+      return ,$vectors.ToArray()
+    }
+    $first = Get-CareerDocumentVectors @('alpha', 'beta') 'test' @{}
+    Save-CareerEmbeddingCache $null
+    $script:CareerState.EmbedCache = $null
+    $again = Get-CareerDocumentVectors @('alpha', 'beta', 'gamma') 'test' @{}
+    Assert-Equal 'saved posting embeddings are reloaded without re-embedding' 3 $script:embedCalls
+    Assert-Equal 'reloaded vector keeps values' 0.25 $again[1][1]
+  } finally { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+}
 
 $wherepicks = @'
 <script type="application/ld+json">{"@type":"ItemList","numberOfItems":3}</script>
@@ -744,6 +948,27 @@ try {
   Assert-Equal 'listener responds to consecutive requests' 4 $responses
   if ($ready) {
     $base = "http://localhost:$testPort"
+    $request = [Net.HttpWebRequest]::Create("$base/api/career-scan")
+    $request.Method = 'POST'; $request.ContentType = 'application/json'; $request.Headers['Origin'] = 'http://example.test'
+    $bytes = [Text.Encoding]::UTF8.GetBytes('{"cv":"test","preferences":""}')
+    $request.ContentLength = $bytes.Length
+    $stream = $request.GetRequestStream(); $stream.Write($bytes, 0, $bytes.Length); $stream.Close()
+    $foreignRejected = $false
+    try { $response = $request.GetResponse(); $response.Close() } catch [Net.WebException] { $foreignRejected = [int]$_.Exception.Response.StatusCode -eq 403; $_.Exception.Response.Close() }
+    Assert-Equal 'career scan rejects foreign origin' $true $foreignRejected
+    $request = [Net.HttpWebRequest]::Create("$base/api/career-scan")
+    $request.Method = 'POST'; $request.ContentType = 'application/json'; $request.Headers['Origin'] = $base
+    $bytes = [Text.Encoding]::UTF8.GetBytes('{"cv":[],"preferences":""}')
+    $request.ContentLength = $bytes.Length
+    $stream = $request.GetRequestStream(); $stream.Write($bytes, 0, $bytes.Length); $stream.Close()
+    $invalidRejected = $false
+    try { $response = $request.GetResponse(); $response.Close() } catch [Net.WebException] { $invalidRejected = [int]$_.Exception.Response.StatusCode -eq 400; $_.Exception.Response.Close() }
+    Assert-Equal 'career scan rejects invalid profiles' $true $invalidRejected
+    foreach ($asset in @('/pdfjs/pdf.mjs', '/pdfjs/pdf.worker.mjs', '/pdfjs/cmaps/78-H.bcmap', '/pdfjs/standard_fonts/FoxitSerif.pfb')) {
+      $request = [Net.HttpWebRequest]::Create("$base$asset")
+      $response = $request.GetResponse()
+      try { Assert-Equal "PDF asset served: $asset" 200 ([int]$response.StatusCode) } finally { $response.Close() }
+    }
     $request = [Net.HttpWebRequest]::Create("$base/api/disconnect?provider=google2")
     $request.Method = 'POST'; $request.Headers['Origin'] = $base; $request.ContentLength = 0
     $response = $request.GetResponse(); $response.Close()
@@ -814,6 +1039,10 @@ try {
   }
   Remove-Item -LiteralPath $testAppData -Force
 }
+
+$tailorKeywords = @(Get-CareerPostingKeywords 'Power BI Developer' 'Build Power BI dashboards and DAX measures on Microsoft Fabric. Strong SQL needed. Power BI certification valued.')
+Assert-Equal 'tailoring keywords include the core skills' $true ([bool]($tailorKeywords -contains 'power bi' -and $tailorKeywords -contains 'dax' -and $tailorKeywords -contains 'sql'))
+Assert-Equal 'keyword presence honours word boundaries' $true ([bool]((Test-CareerTermInText 'sql' 'I write SQL daily') -and -not (Test-CareerTermInText 'sql' 'nosqlish')))
 
 if ($failures -gt 0) { Write-Host "$failures test(s) failed"; exit 1 }
 Write-Host 'All server tests passed'

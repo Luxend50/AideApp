@@ -246,6 +246,8 @@ textarea { width: 100%; resize: vertical; padding: 12px; border: 1px solid #e1e6
 textarea:focus { border-color: #89a996; box-shadow: 0 0 0 3px rgba(46, 116, 94, .08); }
 textarea::placeholder { color: #a4ada8; }
 .form-panel form textarea + label { margin-top: 10px; }
+.form-panel #cv-pdf { display: block; max-width: 100%; margin-top: 8px; color: var(--ink); font-size: 11px; }
+.form-panel #cv-pdf-status { margin-top: 8px; }
 .form-actions { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 10px; }
 .save-status { color: var(--green); font-size: 10px; }
 .save-status.save-error { color: #9b5b4b; }
@@ -415,3 +417,13 @@ input:focus-visible, button:focus-visible, a:focus-visible { outline: 3px solid 
   :root[data-theme="dark"] .local-note { background: #29332e; }
   :root[data-theme="dark"] :is(input, textarea)::placeholder { color: #aab9b1; opacity: 1; }
   :root[data-theme="dark"] :is(button, a, input, textarea):focus-visible { outline-color: #a8e1c4; }
+
+.tailor-panel textarea { width: 100%; box-sizing: border-box; }
+.tailor-option { display: inline-block; margin: 0 1rem 0.25rem 0; }
+.tailor-controls { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
+
+.role-description { white-space: pre-wrap; max-height: 28rem; overflow: auto; padding: 0.75rem; border: 1px solid var(--line, #ddd); border-radius: 8px; }
+.role-block { margin: 1.25rem 0; }
+.role-block textarea, .role-block input[type=text] { width: 100%; box-sizing: border-box; margin: 0.5rem 0; }
+.kw-present { background: #cdeed3; color: inherit; }
+.kw-missing { background: #ffd9a8; color: inherit; }
