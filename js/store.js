@@ -136,7 +136,7 @@ export function createStore(storage = globalThis.localStorage, makeId = () => `t
       storage.setItem(STORAGE_KEYS.experience, text(data.experience));
       storage.setItem(STORAGE_KEYS.goals, text(data.goals));
       storage.setItem(STORAGE_KEYS.notes, text(data.notes));
-      storage.setItem(STORAGE_KEYS.jobKeywords, text(data.jobKeywords).slice(0, 100));
+      storage.setItem(STORAGE_KEYS.jobKeywords, text(data.jobKeywords).slice(0, 1000));
     },
     clearAll() {
       Object.values(STORAGE_KEYS).forEach(key => storage.removeItem(key));

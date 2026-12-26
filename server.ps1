@@ -29,7 +29,12 @@ $script:TokenStore = [hashtable]::Synchronized(@{})
 $script:AuthTransactions = [hashtable]::Synchronized(@{})
 $script:BriefingCache = [hashtable]::Synchronized(@{})
 $script:ApiCache = [hashtable]::Synchronized(@{})
-$script:Locks = @{ Token = New-Object object }
+$script:Locks = @{ Token = New-Object object; Jobs = New-Object object }
+$script:CareerState = [hashtable]::Synchronized(@{
+  Lock = New-Object object; Pool = $null; SourcePool = $null; Workers = New-Object System.Collections.ArrayList
+  Generation = ''; Cv = ''; Preferences = ''; Region = 'all'; Status = 'idle'; Message = ''; Error = ''
+  Warnings = @(); Results = @(); Postings = [hashtable]::Synchronized(@{}); EmbedCache = $null; EmbedCachePath = (Join-Path $env:LOCALAPPDATA 'PersonalAide\career-embeddings.tsv')
+})
 $script:Http = $null
 $script:Listener = $null
 $script:GoogleCallbackListener = $null
@@ -1759,25 +1764,1129 @@ function Search-Locations {
 }
 
 function Search-Jobs {
-  param([string]$Query)
-  $q = $Query.Trim()
-  if ($q.Length -lt 2 -or $q.Length -gt 100) { throw 'Enter between 2 and 100 characters of keywords.' }
-  return Get-CachedValue "jobs:$($q.ToLowerInvariant())" 60 {
-    $uri = 'https://remotive.com/api/remote-jobs?limit=15&search=' + (Encode-QueryValue $q)
-    $result = Invoke-RestMethod -Method Get -Uri $uri -TimeoutSec 30 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
-    @($result.jobs | Where-Object { ([string]$_.url).StartsWith('https://') } | ForEach-Object {
-      [pscustomobject]@{
-        title = [string]$_.title
-        company = [string]$_.company_name
-        url = [string]$_.url
-        published = [string]$_.publication_date
-        location = [string]$_.candidate_required_location
-        category = [string]$_.category
+  param([string]$Source, [switch]$AllowQuery)
+  $kind = $Source
+  $sources = @{
+    remotive = @{ uri = 'https://remotive.com/api/remote-jobs?limit=100'; ttl = 360; name = 'Remotive' }
+    remoteok = @{ uri = 'https://remoteok.com/api'; ttl = 60; name = 'Remote OK' }
+    himalayas = @{ uri = 'https://himalayas.app/jobs/api/search?worldwide=true&page=1'; ttl = 60; name = 'Himalayas' }
+    careem = @{ uri = 'https://boards-api.greenhouse.io/v1/boards/careem/jobs?content=true'; ttl = 60; name = 'Careem' }
+    agoda = @{ uri = 'https://boards-api.greenhouse.io/v1/boards/agoda/jobs?content=true'; ttl = 60; name = 'Agoda' }
+    stripe = @{ uri = 'https://boards-api.greenhouse.io/v1/boards/stripe/jobs?content=true'; ttl = 60; name = 'Stripe' }
+    cloudflare = @{ uri = 'https://boards-api.greenhouse.io/v1/boards/cloudflare/jobs?content=true'; ttl = 60; name = 'Cloudflare' }
+    airbnb = @{ uri = 'https://boards-api.greenhouse.io/v1/boards/airbnb/jobs?content=true'; ttl = 60; name = 'Airbnb' }
+    jobicy = @{ uri = 'https://jobicy.com/api/v2/remote-jobs?count=50&geo=anywhere'; ttl = 60; name = 'Jobicy' }
+    workingnomads = @{ uri = 'https://www.workingnomads.com/api/exposed_jobs/'; ttl = 60; name = 'Working Nomads' }
+  }
+  foreach ($board in @(
+    @('gitlab', 'GitLab'), @('databricks', 'Databricks'), @('datadog', 'Datadog'), @('elastic', 'Elastic'), @('mongodb', 'MongoDB'),
+    @('canonical', 'Canonical'), @('okta', 'Okta'), @('fivetran', 'Fivetran'), @('sigmacomputing', 'Sigma Computing'),
+    @('xendit', 'Xendit'), @('wise', 'Wise'), @('figma', 'Figma'), @('coinbase', 'Coinbase'), @('binance', 'Binance'), @('okx', 'OKX'), @('twilio', 'Twilio'),
+    @('affirm', 'Affirm'), @('brex', 'Brex'), @('mixpanel', 'Mixpanel'), @('pagerduty', 'PagerDuty'), @('newrelic', 'New Relic'), @('jfrog', 'JFrog'),
+    @('payoneer', 'Payoneer'), @('thunes', 'Thunes'), @('reddit', 'Reddit'), @('pinterest', 'Pinterest')
+  )) {
+    $sources[$board[0]] = @{ uri = "https://boards-api.greenhouse.io/v1/boards/$($board[0])/jobs?content=true"; ttl = 60; name = $board[1] }
+  }
+  foreach ($slug in @('palantir', 'gohighlevel', 'crypto', 'nium', 'mindtickle', 'jumpcloud')) {
+    $sources["lever-$slug"] = @{ uri = "https://api.lever.co/v0/postings/${slug}?mode=json"; ttl = 60; name = "$slug"; kind = 'lever' }
+  }
+  foreach ($slug in @('notion', 'ramp', 'openai', 'vanta', 'snowflake', 'supabase', 'cohere', 'airwallex', 'clickhouse', 'lovable', 'hex', 'sentry', 'astronomer', 'modal', 'replit', 'temporal', '1password', 'linear', 'sierra')) {
+    $sources["ashby-$slug"] = @{ uri = "https://api.ashbyhq.com/posting-api/job-board/$slug"; ttl = 60; name = "$slug"; kind = 'ashby' }
+  }
+  $sources['jobicydata'] = @{ uri = 'https://jobicy.com/api/v2/remote-jobs?count=100&industry=data-science'; ttl = 60; name = 'Jobicy' }
+  if ($AllowQuery -and $Source -like 'himalayas-q:*') {
+    $query = $Source.Substring(12).Trim()
+    if ($query.Length -lt 2 -or $query.Length -gt 40) { throw 'Invalid job search phrase.' }
+    $sources[$Source] = @{ uri = 'https://himalayas.app/jobs/api/search?q=' + [uri]::EscapeDataString($query) + '&page={0}'; ttl = 60; name = 'Himalayas'; pages = 5 }
+    $kind = 'himalayas'
+  } elseif ($Source -eq 'jobicydata') { $kind = 'jobicy' }
+  elseif ($sources.ContainsKey($Source) -and $sources[$Source].kind) { $kind = $sources[$Source].kind }
+  if (-not $sources.ContainsKey($Source)) { throw 'Unknown job source.' }
+  $config = $sources[$Source]
+  # A separate lock per source avoids duplicate in-flight requests while allowing sources to run in parallel.
+  [System.Threading.Monitor]::Enter($script:Locks.Jobs)
+  try {
+    if (-not $script:Locks.ContainsKey("jobs:$Source")) { $script:Locks["jobs:$Source"] = New-Object object }
+    $lock = $script:Locks["jobs:$Source"]
+  } finally { [System.Threading.Monitor]::Exit($script:Locks.Jobs) }
+  [System.Threading.Monitor]::Enter($lock)
+  try {
+    return Get-CachedValue "jobs:$Source" $config.ttl {
+      if ($config.pages) {
+        $items = @()
+        for ($page = 1; $page -le $config.pages; $page++) {
+          $pageResult = Invoke-RestMethod -Method Get -Uri ($config.uri -f $page) -TimeoutSec 30 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
+          if ($null -eq $pageResult.jobs -or $pageResult.jobs -isnot [array]) { throw "$($config.name) returned an invalid jobs response." }
+          if (-not $pageResult.jobs.Count) { break }
+          $items += @($pageResult.jobs)
+        }
+        $result = [pscustomobject]@{ jobs = $items }
+      } else {
+        $result = Invoke-RestMethod -Method Get -Uri $config.uri -TimeoutSec 30 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
       }
-    })
+      if ($Source -eq 'remoteok') { $items = @($result | Where-Object { $_.position -and $_.url }) }
+      elseif ($kind -eq 'lever') {
+        if ($result -isnot [array]) { throw "$($config.name) returned an invalid jobs response." }
+        $items = @($result)
+      }
+      elseif ($Source -eq 'workingnomads') {
+        if ($result -isnot [array]) { throw "$($config.name) returned an invalid jobs response." }
+        $items = @($result)
+      }
+      else {
+        if ($null -eq $result.jobs -or $result.jobs -isnot [array]) { throw "$($config.name) returned an invalid jobs response." }
+        $items = @($result.jobs)
+      }
+      foreach ($item in $items) {
+        $title = ''; $company = ''; $url = ''; $published = ''; $location = ''; $category = ''; $tags = @(); $description = ''; $expiry = 0; $restrictions = @(); $timezones = @(); $eligibilityKnown = $false
+        switch ($kind) {
+          'remotive' {
+            $title = $item.title; $company = $item.company_name; $url = $item.url; $published = $item.publication_date
+            $location = $item.candidate_required_location; $category = $item.category; $tags = @($item.tags); $description = $item.description
+          }
+          'remoteok' {
+            $title = $item.position; $company = $item.company; $url = $item.url; $published = $item.date
+            $location = $item.location; $tags = @($item.tags); $description = $item.description
+          }
+          'himalayas' {
+            $title = $item.title; $company = $item.companyName; $url = $item.applicationLink
+            $eligibilityKnown = $item.locationRestrictions -is [array] -and $item.timezoneRestrictions -is [array]
+            $location = (@($item.locationRestrictions) -join ', '); $restrictions = @($item.locationRestrictions); $timezones = @($item.timezoneRestrictions)
+            $tags = @($item.categories); $description = $item.description; $expiry = [long]$item.expiryDate
+            if ($item.pubDate) { $published = [DateTimeOffset]::FromUnixTimeSeconds([long]$item.pubDate).ToString('o') }
+          }
+          'jobicy' {
+            $title = $item.jobTitle; $company = $item.companyName; $url = $item.url; $published = $item.pubDate
+            $location = $item.jobGeo; $category = (@($item.jobIndustry) -join ', '); $description = $item.jobDescription
+          }
+          'lever' {
+            $title = $item.text; $company = $config.name; $url = $item.hostedUrl
+            if ($item.createdAt) { $published = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$item.createdAt).ToString('o') }
+            $location = (@($item.categories.allLocations) + @($item.categories.location) | Where-Object { $_ } | Select-Object -Unique) -join '; '
+            $category = $item.categories.team; $description = $item.descriptionPlain + "
+" + $item.additionalPlain
+          }
+          'ashby' {
+            $title = $item.title; $company = $config.name; $url = $item.jobUrl; $published = $item.publishedAt
+            $location = (@($item.location) + @($item.secondaryLocations | ForEach-Object { $_.location }) | Where-Object { $_ }) -join '; '
+            $category = $item.department; $description = $item.descriptionHtml
+          }
+          'workingnomads' {
+            $title = $item.title; $company = $item.company_name; $url = $item.url; $published = $item.pub_date
+            $location = $item.location; $category = $item.category_name
+            $tags = @(([string]$item.tags) -split ',' | ForEach-Object { $_.Trim() }); $description = $item.description
+          }
+          default {
+            $title = $item.title; $company = $config.name; $url = $item.absolute_url
+            $location = $item.location.name; $published = $item.updated_at; $description = $item.content
+          }
+        }
+        if ($expiry -gt 0 -and $expiry -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) { continue }
+        if (-not $title -or ([string]$url) -notmatch '^https://') { continue }
+        $description = [Net.WebUtility]::HtmlDecode([Net.WebUtility]::HtmlDecode([string]$description))
+        $description = [regex]::Replace($description, '(?i)<\s*(?:br\s*/?|/p|/div|/li|/h[1-6]|/tr)\s*>', "`n")
+        $description = [regex]::Replace($description, '<[^>]*>', ' ')
+        $description = [regex]::Replace($description, '[^\S\r\n]+', ' ').Trim()
+        [pscustomobject]@{
+          title = [string]$title; company = [string]$company; url = [string]$url; published = [string]$published
+          location = [string]$location; category = [string]$category; tags = @($tags | Where-Object { $_ } | ForEach-Object { [string]$_ })
+          description = $description.Substring(0, [Math]::Min(100000, $description.Length))
+          descriptionTruncated = $description.Length -gt 100000
+          source = $config.name; restrictions = @($restrictions | Where-Object { $_ }); timezones = @($timezones | Where-Object { $null -ne $_ }); eligibilityKnown = $eligibilityKnown; expiry = $expiry
+        }
+      }
+    }
+  } finally { [System.Threading.Monitor]::Exit($lock) }
+}
+
+function Get-CareerEmbeddings {
+  param([object[]]$Texts)
+  if ($Texts.Count -lt 1 -or $Texts.Count -gt 8) { throw 'Send between 1 and 8 text segments.' }
+  foreach ($text in $Texts) {
+    if ($text -isnot [string] -or -not $text.Trim() -or $text.Length -gt 1400) { throw 'A text segment is empty or too long.' }
+  }
+  $payload = ConvertTo-Json -InputObject @{ model = 'embeddinggemma:300m-qat-q8_0'; input = @($Texts); truncate = $false; keep_alive = '5m' } -Depth 5 -Compress
+  $handler = New-Object System.Net.Http.HttpClientHandler
+  $handler.UseProxy = $false
+  $handler.AllowAutoRedirect = $false
+  $client = New-Object System.Net.Http.HttpClient($handler)
+  $client.Timeout = [TimeSpan]::FromSeconds(180)
+  $content = New-Object System.Net.Http.StringContent($payload, [Text.Encoding]::UTF8, 'application/json')
+  try {
+    try { $response = $client.PostAsync('http://127.0.0.1:11434/api/embed', $content).GetAwaiter().GetResult() }
+    catch { throw 'Local AI is unavailable. Start Ollama and ensure embeddinggemma:300m-qat-q8_0 is installed.' }
+    try {
+      if (-not $response.IsSuccessStatusCode) { throw 'Local AI could not process a segment. Check that embeddinggemma:300m-qat-q8_0 is installed and running.' }
+      $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+      try { $data = $body | ConvertFrom-Json -ErrorAction Stop } catch { throw 'Local AI returned an unreadable response.' }
+      if ($data.embeddings -isnot [array] -or $data.embeddings.Count -ne $Texts.Count) { throw 'Local AI returned an invalid response.' }
+      return ,@($data.embeddings)
+    } finally { $response.Dispose() }
+  } finally { $content.Dispose(); $client.Dispose(); $handler.Dispose() }
+}
+
+function Get-CareerTextChunks {
+  param([string]$Text)
+  $remaining = [regex]::Replace($Text, '\s+', ' ').Trim()
+  $chunks = New-Object System.Collections.ArrayList
+  while ($remaining.Length -gt 0) {
+    $end = [Math]::Min(800, $remaining.Length)
+    if ($end -lt $remaining.Length) {
+      $boundary = $remaining.LastIndexOf(' ', $end)
+      if ($boundary -gt 400) { $end = $boundary }
+      if ([char]::IsHighSurrogate($remaining[$end - 1])) { $end-- }
+    }
+    [void]$chunks.Add($remaining.Substring(0, $end).Trim())
+    $remaining = $remaining.Substring($end).Trim()
+  }
+  return ,$chunks.ToArray()
+}
+
+function Test-CareerGeneration {
+  param([string]$Generation)
+  return $script:CareerState.Generation -ceq $Generation
+}
+
+function Get-CareerVectors {
+  param([string[]]$Texts, [string]$Generation)
+  $vectors = New-Object System.Collections.ArrayList
+  for ($i = 0; $i -lt $Texts.Count; $i += 8) {
+    if (-not (Test-CareerGeneration $Generation)) { throw 'Career scan was superseded.' }
+    $end = [Math]::Min($i + 7, $Texts.Count - 1)
+    $batch = @($Texts[$i..$end])
+    $response = Get-CareerEmbeddings $batch
+    foreach ($vector in $response) { [void]$vectors.Add([double[]]$vector) }
+  }
+  return ,$vectors.ToArray()
+}
+
+function Get-CareerJobSegments {
+  param($Job)
+  $title = [string]$Job.title
+  if ($title.Length -gt 200) { $title = $title.Substring(0, 200) }
+  $description = [regex]::Replace([string]$Job.description, '\s+', ' ').Trim()
+  # Titles, intros and requirements carry the fit signal; benefits and legal text only add noise and embedding time.
+  $text = $description.Substring(0, [Math]::Min(1000, $description.Length))
+  if ($description.Length -gt 1000) {
+    $found = [regex]::Match($description.Substring(1000), '(?i)\b(?:requirements|qualifications|what you(?:''ll| will) need|what we(?:''re| are) looking for|who you are|must[- ]have|you have|about you)\b')
+    if ($found.Success) {
+      $start = 1000 + $found.Index
+      $text += ' ' + $description.Substring($start, [Math]::Min(1000, $description.Length - $start))
+    }
+  }
+  $sections = Get-CareerTextChunks $text
+  if (-not $sections.Count) { $sections = @($title) }
+  return ,@($sections | ForEach-Object { "title: $title | text: $_" })
+}
+
+function Test-CareerJobFresh {
+  param($Job, [int]$MaxAgeDays)
+  $published = [DateTimeOffset]::MinValue
+  # Unparseable or missing dates are kept; sources like Greenhouse only expose a last-updated time.
+  if (-not [DateTimeOffset]::TryParse([string]$Job.published, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$published)) { return $true }
+  return $published -ge [DateTimeOffset]::UtcNow.AddDays(-$MaxAgeDays)
+}
+
+function Get-CareerEmbeddingCache {
+  [Threading.Monitor]::Enter($script:CareerState.Lock)
+  try {
+    if ($null -eq $script:CareerState.EmbedCache) {
+      $cache = @{}
+      $path = [string]$script:CareerState.EmbedCachePath
+      if ($path -and (Test-Path -LiteralPath $path)) {
+        try {
+          foreach ($line in [IO.File]::ReadAllLines($path)) {
+            $parts = $line.Split("`t")
+            if ($parts.Count -ne 2) { continue }
+            $bytes = [Convert]::FromBase64String($parts[1])
+            $vector = New-Object 'single[]' ($bytes.Length / 4)
+            [Buffer]::BlockCopy($bytes, 0, $vector, 0, $bytes.Length)
+            $cache[$parts[0]] = $vector
+          }
+        } catch { $cache = @{} }
+      }
+      $script:CareerState.EmbedCache = $cache
+    }
+    return $script:CareerState.EmbedCache
+  } finally { [Threading.Monitor]::Exit($script:CareerState.Lock) }
+}
+
+function Save-CareerEmbeddingCache {
+  param([hashtable]$Keep)
+  $path = [string]$script:CareerState.EmbedCachePath
+  if (-not $path) { return }
+  $cache = Get-CareerEmbeddingCache
+  $builder = New-Object Text.StringBuilder
+  foreach ($key in @($cache.Keys)) {
+    if ($Keep -and -not $Keep.ContainsKey($key)) { [void]$cache.Remove($key); continue }
+    $vector = [single[]]$cache[$key]
+    $bytes = New-Object byte[] ($vector.Length * 4)
+    [Buffer]::BlockCopy($vector, 0, $bytes, 0, $bytes.Length)
+    [void]$builder.Append($key).Append("`t").Append([Convert]::ToBase64String($bytes)).Append("`n")
+  }
+  try {
+    $folder = Split-Path -Parent $path
+    if (-not (Test-Path -LiteralPath $folder)) { New-Item -ItemType Directory -Path $folder -Force | Out-Null }
+    Write-FileAtomic $path ([Text.Encoding]::UTF8.GetBytes($builder.ToString()))
+  } catch { }
+}
+
+function Get-CareerSegmentKeys {
+  param([string[]]$Texts)
+  $hash = [Security.Cryptography.SHA256]::Create()
+  try {
+    return ,@($Texts | ForEach-Object { [Convert]::ToBase64String($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes("embeddinggemma:300m-qat-q8_0`n$_"))) })
+  } finally { $hash.Dispose() }
+}
+
+# Only public posting text is cached on disk; CV and preference text never reaches this cache.
+function Get-CareerDocumentVectors {
+  param([string[]]$Texts, [string]$Generation, [hashtable]$Used)
+  $cache = Get-CareerEmbeddingCache
+  $keys = Get-CareerSegmentKeys $Texts
+  $missing = @(0..($Texts.Count - 1) | Where-Object { -not $cache.ContainsKey($keys[$_]) })
+  if ($missing.Count) {
+    $vectors = Get-CareerVectors @($missing | ForEach-Object { $Texts[$_] }) $Generation
+    for ($i = 0; $i -lt $missing.Count; $i++) { $cache[$keys[$missing[$i]]] = [single[]]$vectors[$i] }
+  }
+  if ($Used) { foreach ($key in $keys) { $Used[$key] = $true } }
+  $result = New-Object System.Collections.ArrayList
+  foreach ($key in $keys) { [void]$result.Add([double[]]$cache[$key]) }
+  return ,$result.ToArray()
+}
+
+function Get-CareerSimilarity {
+  param([object[]]$Queries, [object[]]$Documents)
+  if (-not $Queries.Count -or -not $Documents.Count) { throw 'Local AI returned no vectors.' }
+  $bests = New-Object 'System.Collections.Generic.List[double]'
+  foreach ($query in $Queries) {
+    $best = -2.0
+    foreach ($doc in $Documents) {
+      if (-not $query.Count -or $query.Count -ne $doc.Count) { throw 'Local AI returned incompatible vectors.' }
+      $dot = 0.0; $aa = 0.0; $bb = 0.0
+      for ($i = 0; $i -lt $query.Count; $i++) {
+        $a = [double]$query[$i]; $b = [double]$doc[$i]
+        if ([double]::IsNaN($a) -or [double]::IsInfinity($a) -or [double]::IsNaN($b) -or [double]::IsInfinity($b)) { throw 'Local AI returned invalid vectors.' }
+        $dot += $a * $b; $aa += $a * $a; $bb += $b * $b
+      }
+      if ($aa -eq 0 -or $bb -eq 0) { throw 'Local AI returned an empty vector.' }
+      $best = [Math]::Max($best, $dot / [Math]::Sqrt($aa * $bb))
+    }
+    $bests.Add($best)
+  }
+  # Sections such as education match few postings, so only the strongest half of CV sections counts.
+  $bests.Sort(); $bests.Reverse()
+  $take = [Math]::Max(1, [int][Math]::Ceiling($bests.Count / 2))
+  $sum = 0.0
+  for ($i = 0; $i -lt $take; $i++) { $sum += $bests[$i] }
+  return $sum / $take
+}
+
+function Get-CareerJobRegions {
+  param($Job)
+  $location = [string]$Job.location
+  $regions = New-Object System.Collections.ArrayList
+  if ($location -match '(?i)\b(jordan|amman|aqaba|irbid|zarqa)\b') { [void]$regions.Add('jordan') }
+  if ($location -match '(?i)\b(southeast asia|south east asia|singapore|malaysia|indonesia|thailand|vietnam|viet nam|philippines|cambodia|laos|lao pdr|myanmar|burma|brunei|timor-leste|east timor|jakarta|bangkok|manila|kuala lumpur|ho chi minh|hanoi|phnom penh)\b') { [void]$regions.Add('sea') }
+  $description = [regex]::Replace([string]$Job.description, '\s+', ' ')
+  $restricted = $description -match '(?i)\b(?:must|only|restricted|eligible|authorized|authorised|required)\b.{0,70}\b(?:located|based|residen|country|countries|timezone|time zone|work permit|visa)\b|\b(?:located|based|residen)\b.{0,60}\b(?:only|must|required)\b'
+  if (-not $restricted -and $Job.source -eq 'Himalayas' -and $Job.eligibilityKnown -eq $true -and @($Job.restrictions).Count -eq 0) {
+    $timezones = @($Job.timezones)
+    $allOffsets = @(-11, -10, -9.5, -9, -8, -7, -6, -5, -4, -3.5, -3, -2, -1, 0, 1, 2, 3, 3.5, 4, 4.5, 5, 5.5, 5.75, 6, 6.5, 7, 8, 8.75, 9, 9.5, 10, 10.5, 11, 12, 12.75, 13, 14)
+    $missing = @($allOffsets | Where-Object { $timezones -notcontains $_ })
+    if ($timezones.Count -eq 0 -or $missing.Count -eq 0) { [void]$regions.Add('worldwide') }
+  } elseif (-not $restricted -and $Job.source -in @('Remotive', 'Remote OK', 'Jobicy', 'Working Nomads') -and $location -match '^(?i:worldwide|anywhere|anywhere in the world|worldwide remote|remote worldwide)$') {
+    [void]$regions.Add('worldwide')
+  }
+  return ,$regions.ToArray()
+}
+
+function Get-WorkdaySites {
+  $path = Join-Path $script:Root 'workday-sites.csv'
+  if (-not (Test-Path -LiteralPath $path)) { throw 'The Workday site list is missing.' }
+  $sites = New-Object System.Collections.ArrayList
+  foreach ($row in @(Import-Csv -LiteralPath $path)) {
+    if ($row.url -match '^https://([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com/([A-Za-z0-9_-]+)$') {
+      [void]$sites.Add([pscustomobject]@{ Tenant = $Matches[1]; Host = "$($Matches[1]).$($Matches[2]).myworkdayjobs.com"; Site = $Matches[3] })
+    }
+  }
+  return $sites.ToArray()
+}
+
+function Get-WorkdayPostedAge {
+  param([string]$PostedOn)
+  if ($PostedOn -match '(?i)today') { return 0 }
+  if ($PostedOn -match '(?i)yesterday') { return 1 }
+  if ($PostedOn -match '(?i)(\d+)\+?\s+days?') { if ($PostedOn -match '\+') { return 99 }; return [int]$Matches[1] }
+  return 99
+}
+
+function Invoke-WorkdayBatch {
+  # Runs requests concurrently in batches; failed requests yield $null so one broken site never stops a scan.
+  param($Client, [object[]]$Requests, [int]$BatchSize = 100)
+  $results = New-Object 'object[]' $Requests.Count
+  for ($start = 0; $start -lt $Requests.Count; $start += $BatchSize) {
+    $end = [Math]::Min($start + $BatchSize, $Requests.Count)
+    $tasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
+    for ($i = $start; $i -lt $end; $i++) {
+      $request = $Requests[$i]
+      if ($request.Body) {
+        $content = New-Object System.Net.Http.StringContent($request.Body, [Text.Encoding]::UTF8, 'application/json')
+        $tasks.Add($Client.PostAsync($request.Uri, $content))
+      } else { $tasks.Add($Client.GetAsync($request.Uri)) }
+    }
+    try { [void][System.Threading.Tasks.Task]::WaitAll($tasks.ToArray(), 90000) } catch { }
+    for ($i = $start; $i -lt $end; $i++) {
+      $task = $tasks[$i - $start]
+      if ($task.Status -ne 'RanToCompletion') { continue }
+      $response = $task.Result
+      try {
+        if ($response.IsSuccessStatusCode) { $results[$i] = $response.Content.ReadAsStringAsync().Result | ConvertFrom-Json }
+      } catch { } finally { $response.Dispose() }
+    }
+  }
+  return ,$results
+}
+
+function Search-WorkdayJobs {
+  param([string]$Phrase, [int]$MaxAgeDays = 14, [int]$MaxDetails = 120)
+  $Phrase = $Phrase.Trim()
+  if ($Phrase.Length -lt 2 -or $Phrase.Length -gt 40) { throw 'Invalid job search phrase.' }
+  return Get-CachedValue "jobs:workday:$Phrase" 60 {
+    Add-Type -AssemblyName System.Net.Http
+    $client = New-Object System.Net.Http.HttpClient
+    $client.Timeout = [TimeSpan]::FromSeconds(12)
+    [void]$client.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', 'DaybookLocal/1.0')
+    try {
+      $sites = @(Get-WorkdaySites)
+      $body = @{ appliedFacets = @{}; limit = 20; offset = 0; searchText = $Phrase } | ConvertTo-Json -Compress
+      $requests = @($sites | ForEach-Object { @{ Uri = "https://$($_.Host)/wday/cxs/$($_.Tenant)/$($_.Site)/jobs"; Body = $body } })
+      $responses = Invoke-WorkdayBatch $client $requests
+      $answered = 0; $candidates = New-Object System.Collections.ArrayList
+      for ($i = 0; $i -lt $sites.Count; $i++) {
+        $response = $responses[$i]
+        if ($null -eq $response -or $null -eq $response.jobPostings) { continue }
+        $answered++
+        foreach ($posting in @($response.jobPostings)) {
+          if (-not $posting.externalPath -or (Get-WorkdayPostedAge ([string]$posting.postedOn)) -gt $MaxAgeDays) { continue }
+          $locationText = [string]$posting.locationsText
+          $regions = Get-CareerJobRegions @{ location = $locationText; description = ''; source = 'Workday' }
+          # Multi-location postings hide their places, so the detail page decides.
+          if (-not @($regions).Count -and $locationText -notmatch '(?i)^\d+\s+locations?$') { continue }
+          [void]$candidates.Add([pscustomobject]@{ Site = $sites[$i]; Posting = $posting; Known = [bool]@($regions).Count })
+        }
+      }
+      if (-not $answered) { throw 'No Workday site answered.' }
+      $picked = @($candidates | Sort-Object { -not $_.Known } | Select-Object -First $MaxDetails)
+      $detailRequests = @($picked | ForEach-Object { @{ Uri = "https://$($_.Site.Host)/wday/cxs/$($_.Site.Tenant)/$($_.Site.Site)$($_.Posting.externalPath)"; Body = $null } })
+      $details = if ($detailRequests.Count) { Invoke-WorkdayBatch $client $detailRequests } else { @() }
+      $jobs = New-Object System.Collections.ArrayList
+      for ($i = 0; $i -lt $picked.Count; $i++) {
+        $info = $details[$i].jobPostingInfo
+        if ($null -eq $info -or -not $info.title -or ([string]$info.externalUrl) -notmatch '^https://') { continue }
+        $location = (@($info.location) + @($info.additionalLocations) | Where-Object { $_ }) -join '; '
+        $detailRegions = Get-CareerJobRegions @{ location = $location; description = ''; source = 'Workday' }
+        if (-not @($detailRegions).Count) { continue }
+        $detailRegions = Get-CareerJobRegions @{ location = $location; description = ''; source = 'Workday' }
+        if (-not @($detailRegions).Count) { continue }
+        $description = [Net.WebUtility]::HtmlDecode([Net.WebUtility]::HtmlDecode([string]$info.jobDescription))
+        $description = [regex]::Replace($description, '(?i)<\s*(?:br\s*/?|/p|/div|/li|/h[1-6]|/tr)\s*>', "`n")
+        $description = [regex]::Replace($description, '<[^>]*>', ' ')
+        $description = [regex]::Replace($description, '[^\S\r\n]+', ' ').Trim()
+        [void]$jobs.Add([pscustomobject]@{
+          title = [string]$info.title; company = [string]$picked[$i].Site.Tenant; url = [string]$info.externalUrl; published = [string]$info.startDate
+          location = $location; category = ''; tags = @()
+          description = $description.Substring(0, [Math]::Min(100000, $description.Length))
+          descriptionTruncated = $description.Length -gt 100000
+          source = 'Workday'; restrictions = @(); timezones = @(); eligibilityKnown = $false; expiry = 0
+        })
+      }
+      return $jobs.ToArray()
+    } finally { $client.Dispose() }
   }
 }
 
+function ConvertFrom-HtmlText {
+  param([string]$Html)
+  $text = [Net.WebUtility]::HtmlDecode([Net.WebUtility]::HtmlDecode($Html))
+  $text = [regex]::Replace($text, '(?is)<(script|style)\b.*?</\1>', ' ')
+  $text = [regex]::Replace($text, '(?i)<\s*(?:br\s*/?|/p|/div|/li|/h[1-6]|/tr)\s*>', "`n")
+  $text = [regex]::Replace($text, '<[^>]*>', ' ')
+  $text = [regex]::Replace($text, '[^\S\r\n]+', ' ')
+  return ([regex]::Replace($text, '\s*\n\s*', "`n")).Trim()
+}
+
+function Get-CareerTitleTokens {
+  param([string]$Title)
+  $stop = @('and', 'the', 'for', 'of', 'a', 'an', 'in', 'at', 'to', 'remote', 'hybrid', 'senior', 'sr', 'jr', 'junior')
+  $tokens = New-Object 'System.Collections.Generic.HashSet[string]'
+  foreach ($m in [regex]::Matches($Title.ToLowerInvariant(), '[\p{L}\p{N}+#]+')) { if ($m.Value -notin $stop) { [void]$tokens.Add($m.Value) } }
+  return ,$tokens
+}
+
+function Test-CareerTitleSimilar {
+  param([string]$A, [string]$B)
+  $x = Get-CareerTitleTokens $A; $y = Get-CareerTitleTokens $B
+  if (-not $x.Count -or -not $y.Count) { return $false }
+  $common = 0
+  foreach ($t in $x) { if ($y.Contains($t)) { $common++ } }
+  return ($common / [Math]::Max($x.Count, $y.Count)) -ge 0.7
+}
+
+function Get-LinkedInAlertRoles {
+  param([string]$Html, [string]$Received)
+  $anchors = [regex]::Matches($Html, '<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', 'Singleline')
+  $roles = New-Object System.Collections.ArrayList
+  $starts = New-Object System.Collections.ArrayList
+  for ($i = 0; $i -lt $anchors.Count; $i++) {
+    $href = [Net.WebUtility]::HtmlDecode($anchors[$i].Groups[1].Value)
+    if ($href -match '[?&]url=([^&]+)') { $href = [Uri]::UnescapeDataString($Matches[1]) }
+    if ($href -notmatch '(?i)linkedin\.com/comm/jobs/view/(\d+)|linkedin\.com/jobs/view/(\d+)') { continue }
+    $id = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+    $title = ([regex]::Replace((ConvertFrom-HtmlText $anchors[$i].Groups[2].Value), '\s+', ' ')).Trim()
+    if (-not $title -or $title.Length -gt 140 -or $title -match '(?i)\bis hiring\b|^Hi\b|^View ') { continue }
+    [void]$starts.Add(@{ Id = $id; Title = $title; End = $anchors[$i].Index + $anchors[$i].Length })
+  }
+  $seenIds = @{}
+  for ($i = 0; $i -lt $starts.Count; $i++) {
+    $entry = $starts[$i]
+    if ($seenIds.ContainsKey($entry.Id)) { continue }
+    $limit = if ($i + 1 -lt $starts.Count) { $starts[$i + 1].End } else { $Html.Length }
+    $segment = $Html.Substring($entry.End, [Math]::Min(4000, [Math]::Max(0, $limit - $entry.End)))
+    $company = ''; $location = ''
+    foreach ($line in ((ConvertFrom-HtmlText $segment) -split "`n")) {
+      if ($line.Length -lt 150 -and $line -match '^(.+?)\s\u00B7\s(.+)$') { $company = $Matches[1].Trim(); $location = $Matches[2].Trim(); break }
+    }
+    if (-not $company) { continue }
+    $seenIds[$entry.Id] = $true
+    [void]$roles.Add([pscustomobject]@{ id = $entry.Id; title = $entry.Title; company = $company; location = $location; published = $Received })
+  }
+  return $roles.ToArray()
+}
+
+function Invoke-CareerSearchResults {
+  param([string]$Query)
+  $request = New-Object System.Net.Http.HttpRequestMessage ([System.Net.Http.HttpMethod]::Get), ('https://html.duckduckgo.com/html/?q=' + [Uri]::EscapeDataString($Query))
+  $request.Headers.TryAddWithoutValidation('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Daybook/1.0') | Out-Null
+  $response = $script:Http.SendAsync($request).GetAwaiter().GetResult()
+  try {
+    if ([int]$response.StatusCode -ne 200) { throw "Search returned $([int]$response.StatusCode)." }
+    $content = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+  } finally { $response.Dispose() }
+  $urls = New-Object System.Collections.ArrayList
+  foreach ($m in [regex]::Matches($content, 'class="result__a" href="([^"]+)"')) {
+    $raw = [Net.WebUtility]::HtmlDecode($m.Groups[1].Value)
+    if ($raw -match 'uddg=([^&]+)') { $raw = [Uri]::UnescapeDataString($Matches[1]) }
+    if ($raw -match '^https://') { [void]$urls.Add($raw) }
+  }
+  return $urls.ToArray()
+}
+
+function Get-CareerPostingFromUrl {
+  # Returns @{ Title; Description; Url } for a trusted careers page, or $null.
+  param([string]$Url, [string]$Title, [string]$CompanySlug)
+  $uri = [Uri]$Url
+  $hostName = $uri.Host.ToLowerInvariant()
+  $headers = @{ 'User-Agent' = 'DaybookLocal/1.0'; Accept = 'application/json' }
+  if ($hostName -match '^([a-z0-9-]+)\.wd\d+\.myworkdayjobs\.com$') {
+    $tenant = $Matches[1]
+    if ($uri.AbsolutePath -notmatch '^/(?:[a-z]{2}-[A-Z]{2}/)?([A-Za-z0-9_-]+)(/job/.+)$') { return $null }
+    $site = $Matches[1]; $path = $Matches[2]
+    $detail = Invoke-RestMethod -Uri "https://$hostName/wday/cxs/$tenant/$site$path" -Headers $headers -TimeoutSec 20
+    $info = $detail.jobPostingInfo
+    if (-not $info.jobDescription) { return $null }
+    return @{ Title = [string]$info.title; Description = (ConvertFrom-HtmlText ([string]$info.jobDescription)); Url = [string]$info.externalUrl }
+  }
+  if ($hostName -in @('boards.greenhouse.io', 'job-boards.greenhouse.io') -and $uri.AbsolutePath -match '^/([A-Za-z0-9_-]+)/jobs/(\d+)') {
+    $job = Invoke-RestMethod -Uri "https://boards-api.greenhouse.io/v1/boards/$($Matches[1])/jobs/$($Matches[2])" -Headers $headers -TimeoutSec 20
+    return @{ Title = [string]$job.title; Description = (ConvertFrom-HtmlText ([string]$job.content)); Url = [string]$job.absolute_url }
+  }
+  if ($hostName -eq 'jobs.lever.co' -and $uri.AbsolutePath -match '^/([A-Za-z0-9_-]+)/([0-9a-f-]{36})') {
+    $job = Invoke-RestMethod -Uri "https://api.lever.co/v0/postings/$($Matches[1])/$($Matches[2])" -Headers $headers -TimeoutSec 20
+    return @{ Title = [string]$job.text; Description = ([string]$job.descriptionPlain + "`n" + [string]$job.additionalPlain); Url = [string]$job.hostedUrl }
+  }
+  $knownBoards = '(^|\.)(linkedin|indeed|glassdoor|builtin|simplyhired|ziprecruiter|jooble|monster|talent|adzuna|jobrapido|learn4good|careerjet|bayt|naukri|facebook|reddit|youtube)\.'
+  $own = $hostName -match '(^|\.)(ashbyhq|workable|smartrecruiters|icims|taleo|oraclecloud|successfactors|bamboohr|recruitee|breezy|jobvite)\.' -or ($CompanySlug.Length -ge 4 -and $hostName.Replace('-', '').Contains($CompanySlug))
+  if ($hostName -match $knownBoards -or -not $own) { return $null }
+  $page = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 20 -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' }
+  $html = [string]$page.Content
+  foreach ($m in [regex]::Matches($html, '(?is)<script[^>]+application/ld\+json[^>]*>(.*?)</script>')) {
+    try { $data = $m.Groups[1].Value | ConvertFrom-Json } catch { continue }
+    foreach ($item in @($data) + @($data.'@graph')) {
+      if ($item -and $item.'@type' -eq 'JobPosting' -and $item.description) {
+        return @{ Title = [string]$item.title; Description = (ConvertFrom-HtmlText ([string]$item.description)); Url = $Url }
+      }
+    }
+  }
+  $text = ConvertFrom-HtmlText $html
+  if ($text.Length -gt 800 -and $text.IndexOf($Title, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return @{ Title = $Title; Description = $text; Url = $Url } }
+  return $null
+}
+
+function Get-CareerAtsJson {
+  param([string]$Key, [string]$Uri, [string]$Method = 'Get', [string]$Body = '')
+  return Get-CachedValue "ats:$Key" 30 {
+    try {
+      if ($Method -eq 'Post') { Invoke-RestMethod -Method Post -Uri $Uri -ContentType 'application/json' -Body $Body -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' } -TimeoutSec 20 }
+      else { Invoke-RestMethod -Uri $Uri -Headers @{ 'User-Agent' = 'DaybookLocal/1.0' } -TimeoutSec 20 }
+    } catch { $null }
+  }
+}
+
+function Get-CareerCompanySlugs {
+  param([string]$Company)
+  $clean = [regex]::Replace($Company.ToLowerInvariant(), '\b(inc|llc|ltd|limited|corp|corporation|gmbh|plc|co|sdn|bhd|pte|pty|group|holdings|the|enterprises|solutions|consulting)\b\.?', ' ')
+  $words = @([regex]::Matches($clean, '[a-z0-9]+') | ForEach-Object { $_.Value })
+  $slugs = New-Object System.Collections.ArrayList
+  if ($words.Count) {
+    foreach ($s in @(($words -join ''), ($words -join '-'), $words[0])) { if ($s.Length -ge 3 -and -not $slugs.Contains($s)) { [void]$slugs.Add($s) } }
+  }
+  return $slugs.ToArray()
+}
+
+function Find-CareerPostingOnAts {
+  param([string]$Title, [string]$Company)
+  foreach ($slug in @(Get-CareerCompanySlugs $Company)) {
+    $gh = Get-CareerAtsJson "gh:$slug" "https://boards-api.greenhouse.io/v1/boards/$slug/jobs"
+    foreach ($job in @($gh.jobs)) {
+      if ($job.title -and (Test-CareerTitleSimilar ([string]$job.title) $Title)) {
+        $detail = Get-CareerAtsJson "ghd:$($job.id)" "https://boards-api.greenhouse.io/v1/boards/$slug/jobs/$($job.id)"
+        if ($detail.content) { return @{ Title = [string]$job.title; Description = (ConvertFrom-HtmlText ([string]$detail.content)); Url = [string]$job.absolute_url } }
+      }
+    }
+    $lv = Get-CareerAtsJson "lv:$slug" "https://api.lever.co/v0/postings/${slug}?mode=json"
+    foreach ($job in @($lv)) {
+      if ($job.text -and (Test-CareerTitleSimilar ([string]$job.text) $Title)) {
+        return @{ Title = [string]$job.text; Description = ([string]$job.descriptionPlain + "`n" + [string]$job.additionalPlain); Url = [string]$job.hostedUrl }
+      }
+    }
+    $ab = Get-CareerAtsJson "ab:$slug" "https://api.ashbyhq.com/posting-api/job-board/$slug"
+    foreach ($job in @($ab.jobs)) {
+      if ($job.title -and (Test-CareerTitleSimilar ([string]$job.title) $Title)) {
+        $text = if ($job.descriptionPlain) { [string]$job.descriptionPlain } else { ConvertFrom-HtmlText ([string]$job.descriptionHtml) }
+        return @{ Title = [string]$job.title; Description = $text; Url = [string]$job.jobUrl }
+      }
+    }
+    $wk = Get-CareerAtsJson "wk:$slug" "https://apply.workable.com/api/v1/widget/accounts/${slug}?details=true"
+    foreach ($job in @($wk.jobs)) {
+      if ($job.title -and (Test-CareerTitleSimilar ([string]$job.title) $Title)) {
+        return @{ Title = [string]$job.title; Description = (ConvertFrom-HtmlText ([string]$job.description)); Url = [string]$job.url }
+      }
+    }
+    $sr = Get-CareerAtsJson "sr:$slug" "https://api.smartrecruiters.com/v1/companies/$slug/postings?limit=100&q=$([Uri]::EscapeDataString($Title))"
+    foreach ($job in @($sr.content)) {
+      if ($job.name -and (Test-CareerTitleSimilar ([string]$job.name) $Title)) {
+        $detail = Get-CareerAtsJson "srd:$($job.id)" "https://api.smartrecruiters.com/v1/companies/$slug/postings/$($job.id)"
+        $sections = $detail.jobAd.sections
+        $html = (@($sections.companyDescription.text, $sections.jobDescription.text, $sections.qualifications.text, $sections.additionalInformation.text) | Where-Object { $_ }) -join "`n"
+        if ($html) { return @{ Title = [string]$job.name; Description = (ConvertFrom-HtmlText $html); Url = [string]$detail.postingUrl } }
+      }
+    }
+    foreach ($site in @(Get-WorkdaySites | Where-Object { $_.Tenant -eq $slug -or ($slug.Length -ge 5 -and ($_.Tenant.Contains($slug) -or ($_.Tenant.Length -ge 5 -and $slug.Contains($_.Tenant)))) } | Select-Object -First 3)) {
+      $body = @{ appliedFacets = @{}; limit = 20; offset = 0; searchText = $Title } | ConvertTo-Json -Compress
+      $wd = Get-CareerAtsJson "wd:$($site.Host):$($site.Site):$Title" "https://$($site.Host)/wday/cxs/$($site.Tenant)/$($site.Site)/jobs" 'Post' $body
+      foreach ($job in @($wd.jobPostings)) {
+        if ($job.title -and $job.externalPath -and (Test-CareerTitleSimilar ([string]$job.title) $Title)) {
+          $detail = Get-CareerAtsJson "wdd:$($site.Host):$($job.externalPath)" "https://$($site.Host)/wday/cxs/$($site.Tenant)/$($site.Site)$($job.externalPath)"
+          $info = $detail.jobPostingInfo
+          if ($info.jobDescription) { return @{ Title = [string]$info.title; Description = (ConvertFrom-HtmlText ([string]$info.jobDescription)); Url = [string]$info.externalUrl } }
+        }
+      }
+    }
+  }
+  return $null
+}
+
+function Find-CareerPostingOnline {
+  param([string]$Title, [string]$Company, $SearchState)
+  $onAts = Find-CareerPostingOnAts $Title $Company
+  if ($onAts -and ([string]$onAts.Description).Length -ge 200) { return $onAts }
+  if ($SearchState.Blocked) { return $null }
+  $slug = ([regex]::Replace($Company.ToLowerInvariant(), '[^a-z0-9]', ''))
+  try { $urls = @(Invoke-CareerSearchResults "`"$Title`" $Company careers") }
+  catch { $SearchState.Blocked = $true; return $null }
+  $tried = 0
+  foreach ($url in $urls) {
+    if ($tried -ge 4) { break }
+    try {
+      $found = Get-CareerPostingFromUrl $url $Title $slug
+      if ($null -eq $found) { continue }
+      $tried++
+      if ((Test-CareerTitleSimilar $found.Title $Title) -and ([string]$found.Description).Length -ge 200) { return $found }
+    } catch { $tried++ }
+  }
+  return $null
+}
+function Get-LinkedInAlertJobs {
+  param([int]$MaxAgeDays = 14, [int]$MaxLookups = 40)
+  if (-not $script:TokenStore.ContainsKey('microsoft')) { return @() }
+  $accessToken = Get-AccessToken 'microsoft'
+  $headers = @{ Authorization = "Bearer $accessToken" }
+  $since = [DateTime]::UtcNow.AddDays(-$MaxAgeDays).ToString('yyyy-MM-ddTHH:mm:ssZ')
+  $uri = 'https://graph.microsoft.com/v1.0/me/messages?$top=40&$select=receivedDateTime,body&$filter=' + [Uri]::EscapeDataString("receivedDateTime ge $since and from/emailAddress/address eq 'jobalerts-noreply@linkedin.com'")
+  $messages = @((Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 45).value)
+  $roles = @{}
+  foreach ($message in $messages) {
+    if ($message.body.contentType -ne 'html') { continue }
+    foreach ($role in @(Get-LinkedInAlertRoles ([string]$message.body.content) ([string]$message.receivedDateTime))) {
+      if (-not $roles.ContainsKey($role.id)) { $roles[$role.id] = $role }
+    }
+  }
+  $jobs = New-Object System.Collections.ArrayList
+  $lookups = @{ n = 0 }; $searchState = @{ Blocked = $false }
+  foreach ($role in ($roles.Values | Sort-Object published -Descending)) {
+    $regions = Get-CareerJobRegions @{ location = $role.location; description = ''; source = 'LinkedIn alert' }
+    if (-not @($regions).Count) { continue }
+    $found = $null
+    if ($lookups.n -lt $MaxLookups) {
+      try {
+        $found = Get-CachedValue "alert-posting:$($role.id)" 720 {
+          $lookups.n++
+          $result = Find-CareerPostingOnline $role.title $role.company $searchState
+          if ($null -eq $result) { [pscustomobject]@{ None = $true } } else { $result }
+        }
+        if ($found -is [pscustomobject] -and $found.None) { $found = $null }
+      } catch { }
+    }
+    $description = if ($found) { [string]$found.Description } else { '' }
+    $finalUrl = if ($found -and $found.Url) { [string]$found.Url } else { "https://www.linkedin.com/jobs/view/$($role.id)" }
+    [void]$jobs.Add([pscustomobject]@{
+      title = $role.title; company = $role.company
+      url = $finalUrl
+      published = $role.published; location = $role.location; category = ''; tags = @()
+      description = $description.Substring(0, [Math]::Min(100000, $description.Length)); descriptionTruncated = $description.Length -gt 100000
+      source = 'LinkedIn alert'; descriptionFrom = if ($found) { ([Uri]$finalUrl).Host } else { '' }
+      restrictions = @(); timezones = @(); eligibilityKnown = $false; expiry = 0
+    })
+  }
+  return $jobs.ToArray()
+}
+
+function Get-CareerSourceResults {
+  param([string[]]$Sources)
+  $pending = New-Object System.Collections.ArrayList
+  try {
+    foreach ($source in $Sources) {
+      $shell = [powershell]::Create()
+      try {
+        $shell.RunspacePool = $script:CareerState.SourcePool
+        [void]$shell.AddScript({
+          param($source)
+          try { [pscustomobject]@{ Source = $source; Jobs = @(if ($source -like 'workday-q:*') { Search-WorkdayJobs $source.Substring(10) } elseif ($source -eq 'linkedin-alerts') { Get-LinkedInAlertJobs } else { Search-Jobs $source -AllowQuery }); Failed = $false } }
+          catch { [pscustomobject]@{ Source = $source; Jobs = @(); Failed = $true } }
+        }).AddArgument($source)
+        [void]$pending.Add(@{ Shell = $shell; Handle = $shell.BeginInvoke() })
+      } catch {
+        $shell.Dispose()
+        throw
+      }
+    }
+    foreach ($item in $pending) {
+      $item.Shell.EndInvoke($item.Handle)
+    }
+  } finally {
+    foreach ($item in $pending) { $item.Shell.Dispose() }
+  }
+}
+
+function Get-CareerPriorityTerms {
+  param([string]$Text)
+  $stop = @('the', 'and', 'for', 'with', 'from', 'this', 'that', 'your', 'you', 'our', 'their', 'have', 'has', 'are', 'was', 'were', 'will', 'can', 'job', 'role', 'roles', 'experience', 'work', 'working', 'skills', 'team', 'manager', 'management', 'lead', 'senior', 'years', 'including', 'support', 'responsible', 'company', 'professional', 'linkedin', 'www', 'com')
+  $terms = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  foreach ($match in [regex]::Matches($Text, '[\p{L}\p{N}][\p{L}\p{N}+#.-]{2,}')) {
+    $word = $match.Value.TrimEnd('.', '-')
+    if ($word.Length -ge 3 -and $word.Length -le 40 -and $word -notin $stop -and $word -notmatch '^\d+$') { [void]$terms.Add($word) }
+  }
+  return ,$terms
+}
+
+function Get-CareerJobPriority {
+  param($Job, $Terms)
+  $score = 0
+  $titleTerms = Get-CareerPriorityTerms ([string]$Job.title)
+  $description = [string]$Job.description
+  $descriptionTerms = Get-CareerPriorityTerms ($description.Substring(0, [Math]::Min(3000, $description.Length)))
+  foreach ($word in $titleTerms) { if ($Terms.Contains($word)) { $score += 4 } }
+  foreach ($word in $descriptionTerms) { if ($Terms.Contains($word)) { $score++ } }
+  return $score
+}
+
+function Get-CareerJobFingerprint {
+  param($Job)
+  $title = [string]$Job.title
+  $content = "$($title.Length):$title$([string]$Job.description)"
+  $hash = [Security.Cryptography.SHA256]::Create()
+  try { return [Convert]::ToBase64String($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($content))) }
+  finally { $hash.Dispose() }
+}
+
+function Set-CareerScanState {
+  param([string]$Generation, [hashtable]$Values)
+  [Threading.Monitor]::Enter($script:CareerState.Lock)
+  try {
+    if ($script:CareerState.Generation -cne $Generation) { return }
+    foreach ($key in $Values.Keys) { $script:CareerState[$key] = $Values[$key] }
+  } finally { [Threading.Monitor]::Exit($script:CareerState.Lock) }
+}
+
+function Get-CareerPreferencePhrases {
+  param([string]$Preferences)
+  $phrases = New-Object System.Collections.ArrayList
+  foreach ($part in [regex]::Split($Preferences, '[,;\r\n]+')) {
+    $phrase = [regex]::Replace($part.Trim().ToLowerInvariant(), '\s+(?:roles?|jobs?|positions?)$', '')
+    if ($phrase.Length -ge 3 -and $phrase.Length -le 40) { [void]$phrases.Add($phrase) }
+  }
+  return ,$phrases.ToArray()
+}
+
+function Test-CareerPreferenceInTitle {
+  param($Job, [string[]]$Phrases)
+  $haystack = ("$($Job.title) $(@($Job.tags) -join ' ')").ToLowerInvariant()
+  foreach ($phrase in $Phrases) { if ($haystack.Contains($phrase)) { return $true } }
+  return $false
+}
+
+function New-CareerResult {
+  param($Job, $Candidate, [double]$Score, [bool]$NearMiss)
+  $posting = [string]$Job.description
+  if ($posting.Length -gt 20000) { $posting = $posting.Substring(0, 20000) }
+  if ($posting.Trim() -and $script:CareerState.Postings) { $script:CareerState.Postings[[string]$Job.url] = @{ title = [string]$Job.title; company = [string]$Job.company; description = $posting } }
+  [pscustomobject]@{
+    id = ([BitConverter]::ToString([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes([string]$Job.url))).Replace('-', '').Substring(0, 12).ToLowerInvariant()); title = $Job.title; company = $Job.company; url = $Job.url; location = $Job.location; source = $Job.source
+    published = $Job.published; expiry = $Job.expiry; regions = @($Candidate.Regions); aiScore = $Score; nearMiss = $NearMiss
+    hasDescription = [bool]([string]$Job.description).Trim(); descriptionTruncated = $Job.descriptionTruncated; descriptionFrom = [string]$Job.descriptionFrom; sourceKey = $Candidate.Source
+  }
+}
+
+function Get-CareerResultList {
+  param($Found, $Near)
+  $hits = @($Found.Values | Where-Object { -not $_.nearMiss } | Sort-Object aiScore -Descending | Select-Object -First 100)
+  $misses = @($Near.Values | Sort-Object aiScore -Descending)
+  return @($hits) + @($misses)
+}
+
+function Test-CareerPreferenceInBody {
+  param($Job, [string[]]$Phrases)
+  $body = ([string]$Job.description).ToLowerInvariant()
+  foreach ($phrase in $Phrases) {
+    $count = 0; $at = 0
+    while ($count -lt 3 -and ($at = $body.IndexOf($phrase, $at, [StringComparison]::Ordinal)) -ge 0) { $count++; $at += $phrase.Length }
+    if ($count -ge 3) { return $true }
+  }
+  return $false
+}
+
+function Invoke-CareerScan {
+  param([string]$Generation, [string]$Cv, [string]$Preferences, [string]$Region = 'all')
+  $sources = @('careem', 'agoda', 'stripe', 'cloudflare', 'airbnb', 'himalayas', 'remotive', 'remoteok', 'jobicy', 'workingnomads',
+    'linkedin-alerts', 'jobicydata', 'affirm', 'brex', 'mixpanel', 'pagerduty', 'newrelic', 'jfrog', 'payoneer', 'thunes', 'reddit', 'pinterest', 'lever-palantir', 'lever-gohighlevel', 'lever-crypto', 'lever-nium', 'lever-mindtickle', 'lever-jumpcloud', 'ashby-notion', 'ashby-ramp', 'ashby-openai', 'ashby-vanta', 'ashby-snowflake', 'ashby-supabase', 'ashby-cohere', 'ashby-airwallex', 'ashby-clickhouse', 'ashby-lovable', 'ashby-hex', 'ashby-sentry', 'ashby-astronomer', 'ashby-modal', 'ashby-replit', 'ashby-temporal', 'ashby-1password', 'ashby-linear', 'ashby-sierra', 'gitlab', 'databricks', 'datadog', 'elastic', 'mongodb', 'canonical', 'okta', 'fivetran', 'sigmacomputing', 'xendit', 'wise', 'figma', 'coinbase', 'binance', 'okx', 'twilio')
+  $maxAgeDays = 14
+  $matchThreshold = 0.42
+  $nearThreshold = 0.34
+  $nearLimit = 12
+  $preferencePhrases = Get-CareerPreferencePhrases $Preferences
+  $sources += @($preferencePhrases | Select-Object -First 5 | ForEach-Object { "himalayas-q:$_"; "workday-q:$_" })
+  try {
+    $cleanCv = [regex]::Replace($Cv, '(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b|\b(?:https?://|www\.)\S+|\b(?:linkedin\.com|github\.com)/\S*', ' ')
+    $cvChunks = Get-CareerTextChunks $cleanCv
+    $queries = @($cvChunks | ForEach-Object { "task: search result | query: Find a job for this candidate: $_" })
+    if (-not $queries.Count) { throw 'Add CV experience before starting a scan.' }
+    $cvVectors = Get-CareerVectors $queries $Generation
+    $preferenceVectors = @()
+    if ($Preferences.Trim()) {
+      $preferenceChunks = Get-CareerTextChunks $Preferences
+      $preferenceQueries = @($preferenceChunks | ForEach-Object { "task: search result | query: Find a job matching these preferences: $_" })
+      if ($preferenceQueries.Count) { $preferenceVectors = Get-CareerVectors $preferenceQueries $Generation }
+    }
+    $priorityTerms = Get-CareerPriorityTerms "$cleanCv $Preferences"
+    $screenCache = @{}
+    $sinceSave = 0
+    while (Test-CareerGeneration $Generation) {
+      $found = @{}; $warnings = New-Object System.Collections.ArrayList; $seen = @{}; $successes = 0
+      $nextCache = @{}; $candidates = New-Object System.Collections.ArrayList; $usedVectors = @{}; $near = @{}
+      Set-CareerScanState $Generation @{ Status = 'scanning'; Message = 'Checking job sources in parallel.'; Error = ''; Warnings = @() }
+      $sourceResults = @(Get-CareerSourceResults $sources)
+      if (-not (Test-CareerGeneration $Generation)) { return }
+      foreach ($result in $sourceResults) {
+        $source = [string]$result.Source
+        if ($result.Failed) { [void]$warnings.Add($source); continue }
+        $successes++
+        foreach ($job in @($result.Jobs)) {
+          if (-not (Test-CareerGeneration $Generation)) { return }
+          if (-not $job.url) { continue }
+          $regions = Get-CareerJobRegions $job
+          if (-not $regions.Count -or ($job.expiry -gt 0 -and $job.expiry -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())) { continue }
+          if ($Region -ne 'all' -and $regions -notcontains $Region) { continue }
+          if (-not (Test-CareerJobFresh $job $maxAgeDays)) { continue }
+          $key = "$source`n$($job.url)"
+          $fingerprint = Get-CareerJobFingerprint $job
+          $cached = $screenCache[$key]
+          $reusable = $null -ne $cached -and $cached.Fingerprint -ceq $fingerprint
+          [void]$candidates.Add([pscustomobject]@{
+            Job = $job; Source = $source; Regions = $regions; Key = $key; Fingerprint = $fingerprint
+            Cached = $reusable; Priority = Get-CareerJobPriority $job $priorityTerms
+          })
+        }
+      }
+      if (-not $successes) { throw 'All job sources failed. Try again later.' }
+      foreach ($key in $screenCache.Keys) {
+        if ($warnings.Contains($screenCache[$key].Source)) { $nextCache[$key] = $screenCache[$key] }
+      }
+      foreach ($old in @($script:CareerState.Results)) {
+        if ($old.url -and -not $old.nearMiss -and $warnings.Contains($old.sourceKey) -and (-not $old.expiry -or $old.expiry -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())) {
+          $found[[string]$old.url] = $old
+        }
+      }
+      Set-CareerScanState $Generation @{ Message = 'Screening jobs in the background.'; Warnings = @($warnings.ToArray()); Results = @(Get-CareerResultList $found $near) }
+      $ordered = @($candidates | Sort-Object @{ Expression = 'Cached'; Descending = $true }, @{ Expression = 'Priority'; Descending = $true })
+      foreach ($candidate in $ordered) {
+        if (-not (Test-CareerGeneration $Generation)) { return }
+        $job = $candidate.Job
+        if ($seen.ContainsKey([string]$job.url)) { continue }
+        if ($candidate.Cached) {
+          $cached = $screenCache[$candidate.Key]
+          $cvScore = $cached.CvScore; $score = $cached.Score
+          foreach ($vectorKey in (Get-CareerSegmentKeys (Get-CareerJobSegments $job))) { $usedVectors[$vectorKey] = $true }
+        } else {
+          $texts = Get-CareerJobSegments $job
+          $documents = Get-CareerDocumentVectors $texts $Generation $usedVectors
+          $cvScore = Get-CareerSimilarity $cvVectors $documents
+          $prefScore = if ($preferenceVectors.Count) { Get-CareerSimilarity $preferenceVectors $documents } else { $cvScore }
+          $score = 0.85 * $cvScore + 0.15 * $prefScore
+          if (++$sinceSave -ge 25) { Save-CareerEmbeddingCache $null; $sinceSave = 0 }
+        }
+        $nextCache[$candidate.Key] = @{ Fingerprint = $candidate.Fingerprint; CvScore = $cvScore; Score = $score; Source = $candidate.Source }
+        $onTopic = $true
+        if ($preferencePhrases.Count) {
+          $titleHit = Test-CareerPreferenceInTitle $job $preferencePhrases
+          $onTopic = $titleHit -or $job.source -eq 'LinkedIn alert' -or (Test-CareerPreferenceInBody $job $preferencePhrases)
+          if ($titleHit) { $cvScore += 0.08; $score += 0.08 }
+        }
+        $isMatch = $onTopic -and $score -ge $matchThreshold -and $cvScore -ge $matchThreshold
+        if (-not $isMatch) {
+          if ($score -lt $nearThreshold) { continue }
+          $near[[string]$job.url] = New-CareerResult $job $candidate $score $true
+          if ($near.Count -gt $nearLimit) {
+            $worst = @($near.GetEnumerator() | Sort-Object { $_.Value.aiScore } | Select-Object -First 1)[0].Key
+            $near.Remove($worst)
+          }
+          Set-CareerScanState $Generation @{ Results = @(Get-CareerResultList $found $near) }
+          continue
+        }
+        $seen[[string]$job.url] = $true
+        $found[[string]$job.url] = New-CareerResult $job $candidate $score $false
+        Set-CareerScanState $Generation @{ Results = @(Get-CareerResultList $found $near) }
+      }
+      $screenCache = $nextCache
+      Save-CareerEmbeddingCache $(if ($warnings.Count -or $Region -ne 'all') { $null } else { $usedVectors })
+      Set-CareerScanState $Generation @{ Status = 'waiting'; Message = 'Background scan finished. The next scan starts in one hour.'; Warnings = @($warnings.ToArray()); Results = @(Get-CareerResultList $found $near) }
+      for ($i = 0; $i -lt 720; $i++) {
+        if (-not (Test-CareerGeneration $Generation)) { return }
+        Start-Sleep -Seconds 5
+      }
+    }
+  } catch {
+    if (Test-CareerGeneration $Generation) {
+      Set-CareerScanState $Generation @{ Status = 'failed'; Message = ''; Error = $_.Exception.Message }
+    }
+  }
+}
+
+function Start-CareerScan {
+  param([string]$Cv, [string]$Preferences, [string]$Region = 'all')
+  if ($Region -notin @('all', 'worldwide', 'jordan', 'sea')) { throw 'Unknown job region.' }
+  if ($Cv.Length -gt 50000 -or $Preferences.Length -gt 1000) { throw 'CV or preferences exceed the size limit.' }
+  [Threading.Monitor]::Enter($script:CareerState.Lock)
+  try {
+    if (-not $Cv.Trim()) {
+      $script:CareerState.Generation = ''; $script:CareerState.Cv = ''; $script:CareerState.Preferences = ''
+      $script:CareerState.Status = 'idle'; $script:CareerState.Results = @(); $script:CareerState.Error = ''; $script:CareerState.Warnings = @()
+      return ''
+    }
+    if ($script:CareerState.Cv -ceq $Cv -and $script:CareerState.Preferences -ceq $Preferences -and $script:CareerState.Region -ceq $Region -and $script:CareerState.Status -in @('scanning', 'waiting')) {
+      return $script:CareerState.Generation
+    }
+    $generation = [guid]::NewGuid().ToString('N')
+    $script:CareerState.Generation = $generation; $script:CareerState.Cv = $Cv; $script:CareerState.Preferences = $Preferences; $script:CareerState.Region = $Region
+    $script:CareerState.Status = 'scanning'; $script:CareerState.Message = 'Starting background job search.'
+    $script:CareerState.Error = ''; $script:CareerState.Warnings = @(); $script:CareerState.Results = @(); $script:CareerState.Postings = [hashtable]::Synchronized(@{})
+    $shell = $null
+    try {
+      $shell = [powershell]::Create()
+      $shell.RunspacePool = $script:CareerState.Pool
+      [void]$shell.AddScript('param($id, $cv, $prefs, $region) Invoke-CareerScan $id $cv $prefs $region').AddArgument($generation).AddArgument($Cv).AddArgument($Preferences).AddArgument($Region)
+      $handle = $shell.BeginInvoke()
+      [void]$script:CareerState.Workers.Add(@{ Shell = $shell; Handle = $handle; Generation = $generation })
+    } catch {
+      if ($shell) { $shell.Dispose() }
+      $script:CareerState.Status = 'failed'; $script:CareerState.Error = 'Could not start the background search.'
+      throw $script:CareerState.Error
+    }
+    return $generation
+  } finally { [Threading.Monitor]::Exit($script:CareerState.Lock) }
+}
+
+function Remove-FinishedCareerWorkers {
+  [Threading.Monitor]::Enter($script:CareerState.Lock)
+  try {
+    for ($i = $script:CareerState.Workers.Count - 1; $i -ge 0; $i--) {
+      $worker = $script:CareerState.Workers[$i]
+      if (-not $worker.Handle.IsCompleted) { continue }
+      try { $worker.Shell.EndInvoke($worker.Handle) | Out-Null }
+      catch {
+        if ($script:CareerState.Generation -ceq $worker.Generation) {
+          $script:CareerState.Status = 'failed'; $script:CareerState.Message = ''
+          $script:CareerState.Error = 'The background search stopped unexpectedly.'
+        }
+      } finally { $worker.Shell.Dispose(); $script:CareerState.Workers.RemoveAt($i) }
+    }
+  } finally { [Threading.Monitor]::Exit($script:CareerState.Lock) }
+}
+
+function Get-CareerScanStatus {
+  param([string]$Generation)
+  [Threading.Monitor]::Enter($script:CareerState.Lock)
+  try {
+    if (-not $Generation -or $script:CareerState.Generation -cne $Generation) { throw 'This career profile was replaced. Start the scan again.' }
+    return @{
+      status = $script:CareerState.Status; message = $script:CareerState.Message; error = $script:CareerState.Error
+      warnings = @($script:CareerState.Warnings); jobs = @($script:CareerState.Results)
+    }
+  } finally { [Threading.Monitor]::Exit($script:CareerState.Lock) }
+}
+
+function Get-CareerPostingKeywords {
+  param([string]$Title, [string]$Text, [int]$Limit = 30)
+  $stop = @{}
+  foreach ($w in ('a an and are as at be been being by can could do does for from has have having if in into is it its of on or our out over per so such than that the their them then there these they this those through to up us we were what when where which while who will with within without would you your about across after all also any around both each etc other more most new not only own same some should very well work working role roles team teams job company candidate candidates experience years year strong ability skills skill knowledge required requirements preferred plus including include includes must need needs able looking join make help use using used based high good great excellent responsible responsibilities opportunity benefits apply application position full time part day days one two three many like get ensure related relevant across both within across including etc'.Split(' '))) { $stop[$w] = $true }
+  $source = ("$Title $Text").ToLowerInvariant()
+  $tokens = @([regex]::Matches($source, '[a-z0-9][a-z0-9+#./\-]*') | ForEach-Object { $_.Value.TrimEnd('.', '/', '-') } | Where-Object { $_.Length -ge 2 })
+  $counts = @{}
+  $titleLower = $Title.ToLowerInvariant()
+  for ($i = 0; $i -lt $tokens.Count; $i++) {
+    $a = $tokens[$i]
+    if (-not $stop.ContainsKey($a) -and $a -notmatch '^\d+$') { $counts[$a] = 1 + [int]$counts[$a] }
+    if ($i + 1 -lt $tokens.Count) {
+      $b = $tokens[$i + 1]
+      if (-not $stop.ContainsKey($a) -and -not $stop.ContainsKey($b) -and $a -notmatch '^\d+$' -and $b -notmatch '^\d+$') { $counts["$a $b"] = 1 + [int]$counts["$a $b"] }
+    }
+  }
+  $known = '(?i)\b(power bi|microsoft fabric|fabric|dax|power query|sql|python|azure|synapse|databricks|snowflake|tableau|etl|elt|data model(?:l)?ing|data warehouse|lakehouse|spark|pyspark|dbt|airflow|excel|vba|power apps|power automate|sharepoint|ssas|ssis|ssrs|kpi|dashboards?|stakeholders?|agile|scrum|machine learning|llm|ai|git|ci/cd|api|rest|javascript|typescript|react|node\.?js|aws|gcp|kubernetes|docker|terraform|oracle|sap|erp|crm|salesforce)\b'
+  $knownHits = @{}
+  foreach ($m in [regex]::Matches($source, $known)) { $knownHits[$m.Value.ToLowerInvariant()] = 1 + [int]$knownHits[$m.Value.ToLowerInvariant()] }
+  $scored = New-Object System.Collections.ArrayList
+  foreach ($term in @($counts.Keys)) {
+    $count = [int]$counts[$term]
+    $inTitle = $titleLower.Contains($term)
+    $isKnown = $knownHits.ContainsKey($term)
+    $technical = $term -match '[0-9+#]' -and $term.Length -le 12
+    if ($count -ge 2 -or $inTitle -or $isKnown -or $technical) {
+      $score = $count + $(if ($inTitle) { 4 } else { 0 }) + $(if ($isKnown) { 3 } else { 0 }) + $(if ($term.Contains(' ')) { 1.5 } else { 0 })
+      [void]$scored.Add([pscustomobject]@{ Term = $term; Score = $score; Count = $count })
+    }
+  }
+  $ordered = @($scored | Sort-Object @{ Expression = 'Score'; Descending = $true }, Term)
+  $picked = New-Object System.Collections.ArrayList
+  foreach ($item in $ordered) {
+    if ($picked.Count -ge $Limit) { break }
+    $covered = $false
+    foreach ($other in $picked) {
+      if ($other.Term.Contains(' ') -and -not $item.Term.Contains(' ') -and $other.Term.Split(' ') -contains $item.Term -and $other.Count -ge $item.Count) { $covered = $true; break }
+    }
+    if (-not $covered) { [void]$picked.Add($item) }
+  }
+  return @($picked | ForEach-Object { $_.Term })
+}
+
+function Test-CareerTermInText {
+  param([string]$Term, [string]$Text)
+  return [regex]::IsMatch($Text.ToLowerInvariant(), '(?<![a-z0-9])' + [regex]::Escape($Term.ToLowerInvariant()) + '(?![a-z0-9])')
+}
+
+function Invoke-OllamaJson {
+  param([string]$Path, $Body = $null, [int]$TimeoutSeconds = 30)
+  $handler = New-Object System.Net.Http.HttpClientHandler
+  $handler.UseProxy = $false
+  $handler.AllowAutoRedirect = $false
+  $client = New-Object System.Net.Http.HttpClient($handler)
+  $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+  $content = $null
+  try {
+    try {
+      if ($null -eq $Body) { $response = $client.GetAsync("http://127.0.0.1:11434$Path").GetAwaiter().GetResult() }
+      else {
+        $content = New-Object System.Net.Http.StringContent((ConvertTo-Json -InputObject $Body -Depth 6 -Compress), [Text.Encoding]::UTF8, 'application/json')
+        $response = $client.PostAsync("http://127.0.0.1:11434$Path", $content).GetAwaiter().GetResult()
+      }
+    } catch { throw 'Local AI is unavailable. Start Ollama.' }
+    try {
+      if (-not $response.IsSuccessStatusCode) { throw 'Local AI could not process the request.' }
+      return ($response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json -ErrorAction Stop)
+    } finally { $response.Dispose() }
+  } finally { if ($content) { $content.Dispose() }; $client.Dispose(); $handler.Dispose() }
+}
+
+function Get-CareerChatModels {
+  try { $tags = Invoke-OllamaJson '/api/tags' } catch { return @() }
+  return @($tags.models | ForEach-Object { [string]$_.name } | Where-Object { $_ -and $_ -notmatch 'embed' })
+}
+
+function Invoke-CareerChat {
+  param([string]$Model, [string]$System, [string]$User)
+  $reply = Invoke-OllamaJson '/api/chat' @{ model = $Model; stream = $false; keep_alive = '5m'; options = @{ temperature = 0.2; num_ctx = 8192 }; messages = @(@{ role = 'system'; content = $System }, @{ role = 'user'; content = $User }) } 900
+  $text = [regex]::Replace(([string]$reply.message.content), '(?s)<think>.*?</think>', '').Trim()
+  if (-not $text) { throw 'The local model returned nothing.' }
+  return $text
+}
+
+function Invoke-CareerTailor {
+  param([string]$Url, [string]$Mode, [string[]]$Confirmed, [string]$Model, [string]$Kind = '', [string]$Question = '')
+  $cv = [string]$script:CareerState.Cv
+  if (-not $cv.Trim()) { throw 'Save your CV first.' }
+  $posting = $script:CareerState.Postings[$Url]
+  if (-not $posting) { throw 'No posting text is available for this role, so the CV cannot be matched to it.' }
+  $keywords = @(Get-CareerPostingKeywords $posting.title $posting.description)
+  $present = @($keywords | Where-Object { Test-CareerTermInText $_ $cv })
+  $missing = @($keywords | Where-Object { $present -notcontains $_ })
+  $models = @(Get-CareerChatModels)
+  $result = @{ keywords = $keywords; present = $present; missing = $missing; models = $models; title = $posting.title; company = $posting.company; description = $posting.description }
+  if ($Mode -ne 'rewrite' -and $Mode -ne 'draft') { return $result }
+  if (-not $models.Count) { throw 'No local chat model is installed. Run: ollama pull qwen2.5:7b-instruct (or another instruct model), then try again.' }
+  if (-not $Model) { $Model = $models[0] }
+  if ($models -notcontains $Model) { throw 'That local model is not installed.' }
+  $allowed = @($Confirmed | Where-Object { $missing -contains $_ })
+  $allowedText = if ($allowed.Count) { ($allowed -join ', ') } else { '(none)' }
+  $facts = "Use ONLY facts already in the CV. Never invent employers, titles, dates, degrees, certifications, tools, skills or numbers. You may mention these missing skills only because the candidate confirmed them: $allowedText. Do not claim any other skill that is missing from the CV. Where the answer needs information the CV does not contain (salary, notice period, visa status, personal details), write [fill in] instead of guessing."
+  $jobText = $posting.description
+  if ($jobText.Length -gt 6000) { $jobText = $jobText.Substring(0, 6000) }
+  $jobBlock = "JOB POSTING`nTitle: $($posting.title)`nCompany: $($posting.company)`nKeywords to match where truthful: $($present -join ', ')`n$jobText`n`nCV`n$cv"
+  if ($Mode -eq 'rewrite') {
+    $system = "You tailor a CV to a job posting. $facts Reword and reorder existing experience and use the posting's exact terminology where the CV already shows the same skill. Keep every employer, job title and date unchanged. Keep a plain-text CV with the same sections. Output only the complete CV text, with no commentary."
+    $user = $jobBlock
+  } else {
+    switch ($Kind) {
+      'cover' { $system = "You write a concise cover note (180 to 260 words, first person, no placeholders other than [fill in]) for a job application. $facts Output only the note."; $user = $jobBlock }
+      'answers' { $system = "You draft short answers (2 to 4 sentences each) to common application questions: 1) Why are you interested in this role? 2) What relevant experience do you have? 3) What is your strongest relevant skill? 4) What is your expected salary? 5) What is your notice period or availability? $facts Number the answers. Output only the answers."; $user = $jobBlock }
+      'interview' { $system = "You prepare the candidate for an interview. List 8 likely interview questions for this role. Under each, give 2 or 3 talking points drawn only from the CV. If the CV has no relevant experience for a question, write 'Gap: be honest and show how you would learn it'. $facts Output only the list."; $user = $jobBlock }
+      'custom' {
+        if (-not $Question.Trim() -or $Question.Length -gt 600) { throw 'Enter a question of up to 600 characters.' }
+        $system = "You answer one application question for the candidate in first person, in 3 to 6 sentences. $facts Output only the answer."
+        $user = "$jobBlock`n`nQUESTION`n$Question"
+      }
+      default { throw 'Unknown draft type.' }
+    }
+  }
+  $text = Invoke-CareerChat $Model $system $user
+  $warnings = New-Object System.Collections.ArrayList
+  $newNumbers = @([regex]::Matches($text, '\d[\d,.%]*') | ForEach-Object { $_.Value.TrimEnd('.', ',') } | Where-Object { -not $cv.Contains($_) } | Select-Object -Unique)
+  if ($newNumbers.Count -and $Kind -ne 'interview') { [void]$warnings.Add("Numbers not in your original CV: $($newNumbers -join ', '). Remove them unless true.") }
+  $added = @($missing | Where-Object { Test-CareerTermInText $_ $text })
+  $unconfirmed = @($added | Where-Object { $allowed -notcontains $_ })
+  if ($unconfirmed.Count) { [void]$warnings.Add("Keywords added that you did not confirm: $($unconfirmed -join ', '). Check they are true or remove them.") }
+  if ($Mode -eq 'rewrite') { $result.tailored = $text } else { $result.text = $text }
+  $result.added = $added; $result.warnings = @($warnings.ToArray()); $result.model = $Model
+  return $result
+}
 function Write-JsonResponse {
   param($Context, [int]$StatusCode, $Value)
   $json = ConvertTo-Json -InputObject $Value -Depth 10 -Compress
@@ -1816,9 +2925,20 @@ function Get-StaticFile {
     '/index.html' = @{ File = 'index.html'; Type = 'text/html; charset=utf-8' }
     '/styles.css' = @{ File = 'styles.css'; Type = 'text/css; charset=utf-8' }
     '/app.js' = @{ File = 'app.js'; Type = 'text/javascript; charset=utf-8' }
+    '/pdfjs/pdf.mjs' = @{ File = 'node_modules\pdfjs-dist\build\pdf.mjs'; Type = 'text/javascript; charset=utf-8' }
+    '/pdfjs/pdf.worker.mjs' = @{ File = 'node_modules\pdfjs-dist\build\pdf.worker.mjs'; Type = 'text/javascript; charset=utf-8' }
   }
   if ($Path -match '^/js/([a-z0-9-]+)\.js$') {
     $files[$Path] = @{ File = "js\$($Matches[1]).js"; Type = 'text/javascript; charset=utf-8' }
+  }
+  if ($Path -cmatch '^/pdfjs/(cmaps|standard_fonts|wasm)/([A-Za-z0-9_-]+)\.(bcmap|pfb|ttf|wasm|js)$') {
+    $folder = $Matches[1]; $name = $Matches[2]; $extension = $Matches[3]
+    if (($folder -eq 'cmaps' -and $extension -eq 'bcmap') -or
+        ($folder -eq 'standard_fonts' -and $extension -in @('pfb', 'ttf')) -or
+        ($folder -eq 'wasm' -and $extension -in @('wasm', 'js'))) {
+      $type = if ($extension -eq 'wasm') { 'application/wasm' } elseif ($extension -eq 'js') { 'text/javascript; charset=utf-8' } else { 'application/octet-stream' }
+      $files[$Path] = @{ File = "node_modules\pdfjs-dist\$folder\$name.$extension"; Type = $type }
+    }
   }
   if (-not $files.ContainsKey($Path) -or -not (Test-Path -LiteralPath (Join-Path $script:Root $files[$Path].File))) {
     Write-TextResponse $Context 404 'text/plain; charset=utf-8' 'Not found'
@@ -1853,6 +2973,44 @@ function Invoke-Request {
   }
   if ($path -in @('/api/hasdata/settings', '/api/hasdata/scan')) {
     Write-JsonResponse $Context 410 @{ error = 'HasData is disabled.' }
+    return
+  }
+  if ($path -eq '/api/career-tailor') {
+    if ($request.HttpMethod -ne 'POST' -or $request.Headers['Origin'] -ne $script:BaseUrl -or $request.ContentType -notlike 'application/json*') {
+      Write-JsonResponse $Context 403 @{ error = 'CV tailoring requests must come from this local app.' }
+      return
+    }
+    try {
+      if ($request.ContentLength64 -lt 0 -or $request.ContentLength64 -gt 20000) { throw 'Request is too large.' }
+      $reader = New-Object IO.StreamReader($request.InputStream, $request.ContentEncoding)
+      try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+      try { $data = $body | ConvertFrom-Json -ErrorAction Stop } catch { throw 'Request was not valid JSON.' }
+      if ($data.url -isnot [string] -or $data.url.Length -gt 2000) { throw 'Invalid role.' }
+      $mode = if ($data.mode -in @('rewrite', 'draft')) { [string]$data.mode } else { 'gaps' }
+      $confirmed = @($data.confirmed | Where-Object { $_ -is [string] -and $_.Length -le 80 } | Select-Object -First 40)
+      Write-JsonResponse $Context 200 (Invoke-CareerTailor $data.url $mode $confirmed ([string]$data.model) ([string]$data.kind) ([string]$data.question))
+    } catch { Write-JsonResponse $Context 400 @{ error = $_.Exception.Message } }
+    return
+  }
+  if ($path -in @('/api/career-scan', '/api/career-scan/status')) {
+    if ($request.HttpMethod -ne 'POST' -or $request.Headers['Origin'] -ne $script:BaseUrl -or $request.ContentType -notlike 'application/json*') {
+      Write-JsonResponse $Context 403 @{ error = 'Career scan requests must come from this local app.' }
+      return
+    }
+    try {
+      if ($request.ContentLength64 -lt 0 -or $request.ContentLength64 -gt 300000) { throw 'Career scan request is too large.' }
+      $reader = New-Object IO.StreamReader($request.InputStream, $request.ContentEncoding)
+      try { $body = $reader.ReadToEnd() } finally { $reader.Dispose() }
+      try { $data = $body | ConvertFrom-Json -ErrorAction Stop } catch { throw 'Career scan request was not valid JSON.' }
+      if ($path -eq '/api/career-scan') {
+        if ($data.cv -isnot [string] -or $data.preferences -isnot [string]) { throw 'Send CV and preferences as text.' }
+        $region = if ($data.region -is [string] -and $data.region) { $data.region } else { 'all' }
+        Write-JsonResponse $Context 200 @{ scanId = (Start-CareerScan $data.cv $data.preferences $region) }
+      } else {
+        if ($data.scanId -isnot [string] -or $data.scanId -notmatch '^[a-f0-9]{32}$') { throw 'Invalid career scan ID.' }
+        Write-JsonResponse $Context 200 (Get-CareerScanStatus $data.scanId)
+      }
+    } catch { Write-JsonResponse $Context 400 @{ error = $_.Exception.Message } }
     return
   }
   if ($request.HttpMethod -eq 'POST' -and $path -in @('/api/perigon/settings', '/api/perigon/scan', '/api/perigon/context')) {
@@ -2049,9 +3207,9 @@ function Invoke-Request {
   }
   if ($path -eq '/api/jobs') {
     try {
-      Write-JsonResponse $Context 200 @{ jobs = @(Search-Jobs ([string]$request.QueryString['q'])); source = 'Remotive' }
+      Write-JsonResponse $Context 200 @{ jobs = @(Search-Jobs ([string]$request.QueryString['source'])) }
     } catch {
-      if ($_.Exception.Message -like 'Enter between*') { Write-JsonResponse $Context 400 @{ error = $_.Exception.Message } }
+      if ($_.Exception.Message -eq 'Unknown job source.') { Write-JsonResponse $Context 400 @{ error = $_.Exception.Message } }
       else { Send-RouteError $Context $_.Exception.Message }
     }
     return
@@ -2076,7 +3234,7 @@ function Process-HttpContext {
 
 function Start-RequestPool {
   $state = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-  $names = 'Root', 'Port', 'BaseUrl', 'GoogleRedirect', 'GoogleCallbackPort', 'MicrosoftRedirect', 'TokenPath', 'ClientIdPath', 'GoogleClientSecretPath', 'HasDataPath', 'PerigonPath', 'ClientIds', 'TokenStore', 'AuthTransactions', 'BriefingCache', 'ApiCache', 'Locks', 'Http'
+  $names = 'Root', 'Port', 'BaseUrl', 'GoogleRedirect', 'GoogleCallbackPort', 'MicrosoftRedirect', 'TokenPath', 'ClientIdPath', 'GoogleClientSecretPath', 'HasDataPath', 'PerigonPath', 'ClientIds', 'TokenStore', 'AuthTransactions', 'BriefingCache', 'ApiCache', 'Locks', 'Http', 'CareerState'
   foreach ($name in $names) {
     $value = (Get-Variable -Scope Script -Name $name).Value
     $state.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry($name, $value, '')))
@@ -2125,6 +3283,11 @@ try {
   Write-Host 'Only this Windows user can decrypt saved mailbox tokens.'
   Write-Host 'Press Ctrl+C to stop.'
   $pool = Start-RequestPool
+  $careerPool = Start-RequestPool
+  $careerPool.SetMaxRunspaces(1) | Out-Null
+  $script:CareerState.Pool = $careerPool
+  $sourcePool = Start-RequestPool
+  $script:CareerState.SourcePool = $sourcePool
   $jobs = New-Object System.Collections.ArrayList
   if (-not $env:DAYBOOK_NO_BROWSER) { Start-Process $script:BaseUrl }
   $appRequest = $script:Listener.BeginGetContext($null, $null)
@@ -2133,6 +3296,7 @@ try {
     $waitHandles = [System.Threading.WaitHandle[]]@($appRequest.AsyncWaitHandle, $googleCallback.AsyncWaitHandle)
     $ready = [System.Threading.WaitHandle]::WaitAny($waitHandles, 2000)
     Remove-FinishedJobs $jobs
+    Remove-FinishedCareerWorkers
     if ($ready -eq 0) {
       $context = $script:Listener.EndGetContext($appRequest)
       Start-RequestJob $pool $context $jobs
@@ -2144,6 +3308,11 @@ try {
     }
   }
 } finally {
+  $script:CareerState.Generation = ''
+  $script:CareerState.Cv = ''
+  $script:CareerState.Preferences = ''
+  if ($careerPool) { $careerPool.Close() }
+  if ($sourcePool) { $sourcePool.Close() }
   if ($pool) { $pool.Close() }
   if ($script:Http) { $script:Http.Dispose() }
   if ($script:Listener -and $script:Listener.IsListening) {
